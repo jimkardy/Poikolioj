@@ -213,6 +213,16 @@ The `.deb` and the release assets are produced by
 `.github/workflows/install-test.yml`. Both are free GitHub Actions on public
 repos.
 
+## What is needed next
+
+1. **Read the kernel linker error.** `.github/workflows/kernel-um-arm64.yml`
+   gets all the way to `arch/um/kernel/skas/stub_exe` and fails linking it. The
+   exact `ld.lld` message is only in the authenticated job log.
+2. **Let Actions write to the repo**, if the convenience commit-backs should
+   work: Settings → Actions → General → Workflow permissions → *Read and write*.
+   Without it, the arm64 installer log stays a job artifact.
+3. **A real phone test.** Nothing here has run on Android.
+
 ## Non-goals
 
 Reimplementing the Docker Engine API (we run the real engine), rootless Docker,
