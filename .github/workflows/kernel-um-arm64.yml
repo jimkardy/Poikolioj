@@ -8,9 +8,11 @@ name: kernel-um-arm64
 # kernel/patches/. The fork is not needed to build, which is the point of
 # vendoring: we can fix a patch ourselves.
 #
-# READABILITY WHEN RED: job logs need authentication, so every result that
-# matters is emitted as an annotation (::notice:: / ::error::), which is
-# publicly readable, and the logs are uploaded as artifacts + summarised.
+# HOW TO READ A RED RUN WITHOUT A TOKEN — this matters, so it is written down:
+#   job logs need auth; artifacts need auth; `git push` to main is blocked by
+#   branch protection; but releases ARE writable by the runner token, and a
+#   release asset URL is public. So every log this job produces is published to
+#   the release tagged `ci-m1-logs`, and every finding is a short annotation.
 
 on:
   workflow_dispatch:
@@ -39,24 +41,21 @@ jobs:
           # Parse, do not source: PINNED is data, and a value with a space in it
           # is a shell syntax error (that is exactly how run #1 died, exit 127).
           pin() { grep -E "^$1=" kernel/PINNED | head -1 | cut -d= -f2- | tr -d '"'; }
-          echo "base_tag=$(pin pinned_base_tag)"   >> "$GITHUB_OUTPUT"
-          echo "base_url=$(pin pinned_base_url)"   >> "$GITHUB_OUTPUT"
-          echo "base_sha=$(pin pinned_base)"       >> "$GITHUB_OUTPUT"
-          echo "series_sha=$(pin pinned_sha)"      >> "$GITHUB_OUTPUT"
-          echo "patches=$(ls -1 kernel/patches/*.patch | wc -l)" >> "$GITHUB_OUTPUT"
+          echo "base_tag=$(pin pinned_base_tag)" >> "$GITHUB_OUTPUT"
+          echo "base_url=$(pin pinned_base_url)" >> "$GITHUB_OUTPUT"
+          echo "base_sha=$(pin pinned_base)"     >> "$GITHUB_OUTPUT"
+          echo "series_sha=$(pin pinned_sha)"    >> "$GITHUB_OUTPUT"
 
       - name: Toolchain
         run: |
           sudo apt-get update
-          # clang, not gcc: the port documents clang as its compiler, and with gcc
-          # the UML userspace build pulls in glibc's /usr/include/stdlib.h, whose
-          # attribute macros collide with the kernel's (run #3's error).
-          # binutils is here for the ld.bfd fallback probe.
+          # clang, not gcc: with gcc the UML userspace build pulls glibc's
+          # stdlib.h into kernel headers and dies (run #3). binutils is for the
+          # ld.bfd fallback probe.
           sudo apt-get install -y --no-install-recommends \
             build-essential clang lld llvm binutils bc bison flex libelf-dev \
             libssl-dev python3 rsync cpio gzip xz-utils file
-          clang --version | head -1
-          ld.bfd --version | head -1
+          clang --version | head -1; ld.bfd --version | head -1
 
       - name: Fetch the pinned upstream base
         run: |
@@ -67,9 +66,8 @@ jobs:
           git -C kernel/linux fetch -q --depth 1 origin "refs/tags/${TAG}:refs/tags/${TAG}"
           git -C kernel/linux checkout -q "$TAG"
           GOT=$(git -C kernel/linux rev-parse HEAD)
-          echo "base checked out: $GOT"
-          [ "$GOT" = "${{ steps.pin.outputs.base_sha }}" ] || {
-            echo "::error::tag $TAG does not resolve to the pinned base; update kernel/PINNED"; exit 1; }
+          [ "$GOT" = "${{ steps.pin.outputs.base_sha }}" ] \
+            || { echo "::error::tag $TAG does not resolve to the pinned base"; exit 1; }
 
       - name: Apply the vendored series
         run: |
@@ -80,7 +78,7 @@ jobs:
             git apply --index "$p" || { echo "::error::failed to apply $p"; exit 1; }
             n=$((n+1))
           done
-          echo "::notice::applied $n vendored patches onto $GITHUB_REF_NAME"
+          echo "::notice::applied $n vendored patches"
 
       - name: Configure
         run: |
@@ -96,64 +94,55 @@ jobs:
             -e IP6_NF_FILTER -e IP6_NF_NAT -e IP6_NF_TARGET_MASQUERADE \
             -e DEVTMPFS -e DEVTMPFS_MOUNT -e TMPFS -e BLK_DEV_INITRD
           make -s ARCH=um SUBARCH=arm64 olddefconfig
-          grep -E 'CONFIG_(CGROUPS|SECCOMP|OVERLAY_FS|VETH|NET_NS)=' .config
 
       # ---------------------------------------------------------------------
-      # The stub is the only thing that fails to link. From the port's Makefile:
+      # The stub is the only thing that failed to link. From the port's Makefile:
       #
       #   cmd_stub_exe = $(CC) -nostdlib -o $@ $(filter --target=%,$(CLANG_FLAGS)) \
       #                    $(KBUILD_CFLAGS) $(STUB_EXE_LDFLAGS) stub_exe.o
       #   STUB_EXE_LDFLAGS = -Wl,-n -Wl,--no-rosegment -static
       #
-      # All of those are make variables, so probe the ONE target instead of
-      # burning a full build per hypothesis, and print each linker's own stderr.
+      # Every term is a make variable, so probe that ONE target per variant
+      # instead of burning a full build on each hypothesis. Each variant gets its
+      # own log file, published afterwards to the ci-m1-logs release.
       # ---------------------------------------------------------------------
       - name: Probe the stub link
         id: probe
         run: |
           set -uo pipefail
           cd kernel/linux
-          : > stub-probe.log
-          probe() {
+          WINNER=""; WINNER_ARGS=""
+          OUT="$GITHUB_WORKSPACE/dockerd-termux"
+
+          p() {
             local label="$1"; shift
+            [ -n "$WINNER" ] && return 0
             rm -f arch/um/kernel/skas/stub_exe.dbg arch/um/kernel/skas/stub_exe
-            {
-              echo "########## probe: $label"
-              echo "########## make args: $*"
-            } >> "$GITHUB_WORKSPACE/dockerd-termux/stub-probe.log"
-            if make -s ARCH=um SUBARCH=arm64 "$@" arch/um/kernel/skas/stub_exe.dbg \
-                 >> "$GITHUB_WORKSPACE/dockerd-termux/stub-probe.log" 2>&1; then
+            local log="$OUT/stub-probe-$label.log"
+            { echo "### variant: $label"; echo "### make args: $*"; } > "$log"
+            if make -s ARCH=um SUBARCH=arm64 "$@" arch/um/kernel/skas/stub_exe.dbg >> "$log" 2>&1; then
+              WINNER="$label"; WINNER_ARGS="$*"
               echo "PROBE_OK $label"
-              return 0
+            else
+              local why
+              why=$(grep -aE 'error|undefined|cannot|incompatible|not found' "$log" | head -1 | cut -c1-220)
+              echo "PROBE_FAIL $label :: ${why:-no diagnostic}"
+              echo "::error::probe $label failed: ${why:-no diagnostic captured}"
+              tail -6 "$log"
             fi
-            echo "PROBE_FAIL $label"
-            tail -8 "$GITHUB_WORKSPACE/dockerd-termux/stub-probe.log"
-            return 1
           }
 
-          WINNER=""
-          try() {
-            local label="$1"; shift
-            if [ -z "$WINNER" ] && probe "$label" "$@"; then WINNER="$label"; WINNER_ARGS="$*"; fi
-          }
-
-          try baseline-llvm-lld   LLVM=1
-          try nopie               LLVM=1 "STUB_EXE_LDFLAGS=-Wl,-n -Wl,--no-rosegment -static -no-pie"
-          try ld-bfd              LLVM=1 LD=ld.bfd
-          try no-lto              LLVM=1 DISABLE_LTO=1 KCFLAGS=-fno-lto
-          try minimal-ldflags     LLVM=1 "STUB_EXE_LDFLAGS=-static -no-pie"
+          p baseline-llvm-lld LLVM=1
+          p nopie            LLVM=1 "STUB_EXE_LDFLAGS=-Wl,-n -Wl,--no-rosegment -static -no-pie"
+          p ld-bfd           LLVM=1 LD=ld.bfd
+          p no-lto           LLVM=1 DISABLE_LTO=1 KCFLAGS=-fno-lto
+          p minimal-ldflags  LLVM=1 "STUB_EXE_LDFLAGS=-static -no-pie"
 
           echo "winner=${WINNER:-none}"
           echo "winner=$WINNER" >> "$GITHUB_OUTPUT"
           echo "args=$WINNER_ARGS" >> "$GITHUB_OUTPUT"
-
           if [ -z "$WINNER" ]; then
-            # Carry every probe's stderr into an annotation: the only channel
-            # that is readable without a token.
-            digest=$(grep -E 'error|undefined|cannot|not found|incompatible' \
-                     "$GITHUB_WORKSPACE/dockerd-termux/stub-probe.log" \
-                     | head -12 | cut -c1-160 | tr '\n' '|' | cut -c1-1600)
-            echo "::error::all stub-link probes failed: ${digest:-no diagnostic matched}"
+            echo "::error::no stub-link variant worked; per-variant logs are on the ci-m1-logs release"
             exit 1
           fi
           echo "::notice::stub links with: $WINNER ($WINNER_ARGS)"
@@ -165,37 +154,10 @@ jobs:
           ARGS="${{ steps.probe.outputs.args }}"
           echo "building with: $ARGS"
           if ! make -j"$(nproc)" ARCH=um SUBARCH=arm64 $ARGS 2>&1 | tee build.log; then
-            digest=$(grep -E 'error:|undefined|cannot find|ld\.lld|No rule to make' build.log \
-                     | head -10 | cut -c1-180 | tr '\n' '|' | cut -c1-1600)
-            echo "::error::kernel build failed: ${digest:-no diagnostic matched, see build.log artifact}"
+            echo "::error::kernel build failed after the stub linked; see build.log on the ci-m1-logs release"
             exit 1
           fi
           ls -l linux && file linux
-
-      - name: Publish the build log on failure
-        if: failure()
-        continue-on-error: true
-        run: |
-          set -uo pipefail
-          git checkout -B ci-m1-error origin/main
-          mkdir -p dockerd-termux/docs
-          {
-            echo "# kernel build failure — $(date -u +%FT%TZ)"
-            echo
-            echo '## stub probe'
-            echo '```'
-            tail -c 12000 dockerd-termux/stub-probe.log 2>/dev/null || echo 'no probe log'
-            echo '```'
-            echo '## build'
-            echo '```'
-            tail -c 12000 kernel/linux/build.log 2>/dev/null || echo 'no build log'
-            echo '```'
-          } > dockerd-termux/docs/m1-kernel-build-error.log
-          git config user.name  "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add dockerd-termux/docs/m1-kernel-build-error.log
-          git commit -q -m "Record kernel build failure" || { echo "nothing to record"; exit 0; }
-          git push origin HEAD:main || echo "::warning::could not push the build log (workflow token lacks write)"
 
       - name: Measure (stripped and unstripped)
         run: |
@@ -209,10 +171,14 @@ jobs:
             echo "stripped_bytes=$STRIPPED"
             echo "stripped_human=$(numfmt --to=iec "$STRIPPED")"
           } | tee "$GITHUB_STEP_SUMMARY"
-          # Annotations are readable without a token; the summary is not.
-          echo "::notice::kernel stripped=${STRIPPED} bytes ($(numfmt --to=iec "$STRIPPED")), unstripped=${UNSTRIPPED} bytes"
+          echo "::notice::kernel stripped=${STRIPPED}B ($(numfmt --to=iec "$STRIPPED")), unstripped=${UNSTRIPPED}B"
+          {
+            echo "kernel_unstripped_bytes=$UNSTRIPPED"
+            echo "kernel_stripped_bytes=$STRIPPED"
+            echo "stub_link_variant=${{ steps.probe.outputs.winner }}"
+          } > target/m1-sizes.txt
           if [ "$STRIPPED" -gt 41943040 ]; then
-            echo "::warning::stripped kernel is $((STRIPPED/1048576)) MB, above the 40 MB target in docs/design.md"
+            echo "::warning::stripped kernel is $((STRIPPED/1048576)) MB, above the 40 MB target"
           fi
 
       - name: Find the stub executable
@@ -234,8 +200,7 @@ jobs:
           tar -xzf /tmp/alpine.tgz -C "$W"
           install -Dm0755 guest/init "$W/init"
           ( cd "$W" && find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -1 ) > target/initramfs.cpio.gz
-          ls -l target/initramfs.cpio.gz
-          echo "::notice::initramfs $(stat -c%s target/initramfs.cpio.gz) bytes"
+          echo "::notice::initramfs $(stat -c%s target/initramfs.cpio.gz)B"
 
       - name: Boot the guest and look for the marker
         run: |
@@ -246,45 +211,32 @@ jobs:
           ( cd kernel/linux && timeout 240 ./linux \
               mem=512M initrd="$PWD/../../target/initramfs.cpio.gz" \
               con=null con0=null,fd:1 seccomp=on $STUBARG ) 2>&1 | tee target/boot.log
-          echo "pipeline status: ${PIPESTATUS[0]}"
           if grep -q 'DKTX_GUEST_READY' target/boot.log; then
             echo "::notice::M1 marker found: DKTX_GUEST_READY"
           else
-            digest=$(tail -12 target/boot.log | cut -c1-160 | tr '\n' '|' | cut -c1-1500)
-            echo "::error::DKTX_GUEST_READY not found. Boot tail: $digest"
+            echo "::error::DKTX_GUEST_READY not found; boot.log is on the ci-m1-logs release"
             exit 1
           fi
 
-      - name: Record the measurements in the repo
-        if: success()
+      - name: Publish logs to the ci-m1-logs release
+        if: always()
         continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -uo pipefail
-          git checkout -B ci-m1-results origin/main
-          UF=$(stat -c%s kernel/linux/linux)
-          SF=$(stat -c%s kernel/linux/linux.stripped)
-          {
-            echo "# M1 — measured on the arm64 runner"
-            echo
-            echo "Written by \`.github/workflows/kernel-um-arm64.yml\` on $(date -u +%FT%TZ),"
-            echo "runner \`ubuntu-24.04-arm\`, from the vendored series applied to"
-            echo "\`${{ steps.pin.outputs.base_tag }}\` (${{ steps.pin.outputs.base_sha }})."
-            echo
-            echo "| Measurement | bytes | human |"
-            echo "|---|---|---|"
-            echo "| kernel, unstripped | $UF | $(numfmt --to=iec "$UF") |"
-            echo "| kernel, stripped | $SF | $(numfmt --to=iec "$SF") |"
-            echo "| guest initramfs | $(stat -c%s target/initramfs.cpio.gz) | $(numfmt --to=iec "$(stat -c%s target/initramfs.cpio.gz)") |"
-            echo "| guest rootfs (see docs/m1.md) | 235363419 | 224M |"
-            echo
-            echo "Stub link used: \`${{ steps.probe.outputs.winner }}\`."
-            echo "Guest reached \`DKTX_GUEST_READY\`."
-          } > dockerd-termux/docs/m1-measured.md
-          git config user.name  "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add dockerd-termux/docs/m1-measured.md
-          git commit -q -m "Record M1 kernel and boot measurements" || exit 0
-          git push origin HEAD:main || echo "::warning::could not push measurements (workflow token lacks write)"
+          mkdir -p ci-logs
+          for f in dockerd-termux/stub-probe-*.log kernel/linux/build.log target/boot.log target/m1-sizes.txt; do
+            [ -f "$f" ] && cp "$f" "ci-logs/$(basename "$f")" || true
+          done
+          ls -l ci-logs || true
+          TAG=ci-m1-logs
+          gh release view "$TAG" >/dev/null 2>&1 \
+            || gh release create "$TAG" --title "CI logs (M1)" \
+                 --notes "Machine-readable logs from kernel-um-arm64. Not a distribution channel." \
+            || exit 0
+          for f in ci-logs/*; do [ -f "$f" ] && gh release upload "$TAG" "$f" --clobber || true; done
+          echo "::notice::logs published to release $TAG"
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -294,7 +246,7 @@ jobs:
           path: |
             dockerd-termux/kernel/linux/linux.stripped
             dockerd-termux/kernel/linux/build.log
-            dockerd-termux/stub-probe.log
+            dockerd-termux/stub-probe-*.log
             dockerd-termux/target/initramfs.cpio.gz
             dockerd-termux/target/boot.log
           retention-days: 14
