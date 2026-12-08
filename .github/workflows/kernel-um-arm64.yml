@@ -34,9 +34,11 @@ env:
   KBUILD_BUILD_TIMESTAMP: "Thu Jan  1 00:00:00 UTC 1970"
   KBUILD_BUILD_USER: dktx
   KBUILD_BUILD_HOST: dktx-ci
-  # Known-good stub link (see docs/m1.md): the port's own
-  # `-Wl,-n -Wl,--no-rosegment -static` fails under lld.
-  STUB_EXE_LDFLAGS: "-static -no-pie"
+# NOTE: STUB_EXE_LDFLAGS cannot be set here. arch/um/kernel/skas/Makefile assigns
+# it with `=`, which overrides the environment; it has to be a command-line make
+# variable. Run #10 proved it: the env var was ignored and the pristine
+# `-Wl,-n -Wl,--no-rosegment -static` reached GNU ld, which does not know
+# --no-rosegment ("unrecognized option", exit 1).
 
 jobs:
   build-and-boot:
@@ -124,7 +126,12 @@ jobs:
           cd kernel/linux
           # `linux` is what the harness builds; the default `all` target is what
           # used to die in scripts/Makefile.vmlinux_a.
-          if make O="$O" ARCH=um SUBARCH=arm64 LLVM=1 -j"$(nproc)" linux 2>&1 | tee "$O/build.log"; then
+          # STUB_EXE_LDFLAGS must be on the command line, not in the environment:
+          # skas/Makefile sets it with `=`. `-Wl,-n -Wl,--no-rosegment` are what
+          # break the link (GNU ld has no --no-rosegment); `-static -no-pie`
+          # produces a valid static stub.
+          if make O="$O" ARCH=um SUBARCH=arm64 LLVM=1 -j"$(nproc)" \
+               STUB_EXE_LDFLAGS="-static -no-pie" linux 2>&1 | tee "$O/build.log"; then
             echo "::notice::kernel build succeeded"
           else
             echo "::error::kernel build failed; build.log is published to the ci-m1-logs release"
