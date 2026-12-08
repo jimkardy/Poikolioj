@@ -54,13 +54,32 @@ upstream UML (kernel.org, x86-centric)
 CI applies `kernel/patches/*.patch` onto the pinned base tag and builds with the
 arm64 UML defconfig. Locally (no toolchain is installed in this skeleton):
 
-```sh
-# 1. import or refresh the series
-./scripts/vendor-kernel.sh --ref um-arm64
+The port's own documented recipe, which is what CI follows:
 
-# 2. build (needs clang + a kernel tree checkout, ~GB of scratch space)
-#    CI does exactly this; see .github/workflows/kernel-um-arm64.yml
+```sh
+make ARCH=um SUBARCH=arm64 LLVM=1 defconfig
+./scripts/kconfig/merge_config.sh -m -O . .config tools/um-arm64/config/docker.config
+make ARCH=um SUBARCH=arm64 LLVM=1 olddefconfig
+make ARCH=um SUBARCH=arm64 LLVM=1 -j$(nproc) STUB_EXE_LDFLAGS="-static -no-pie"
 ```
+
+Importing or refreshing the series itself: `./scripts/vendor-kernel.sh --ref um-arm64`.
+Build scratch is a few GB; CI does not commit any of it.
+
+## Known build issues (found by building it, not by reading it)
+
+**The stub does not link under lld with the port's own LDFLAGS.**
+`arch/um/kernel/skas/Makefile` sets `STUB_EXE_LDFLAGS = -Wl,-n -Wl,--no-rosegment -static`.
+With `LLVM=1` on Ubuntu 24.04 arm64, that link fails. Linking succeeds with
+`STUB_EXE_LDFLAGS=-static -no-pie`, which is what
+`.github/workflows/kernel-um-arm64.yml` uses after probing variants. If the
+stub link fails for you, override that variable first.
+
+**`Makefile.vmlinux_a` cannot find `built-in.a`.** After all archives build, the
+final vmlinux step reports `No rule to make target 'built-in.a', needed by
+'built-in-fixup.a'`. Unresolved as of 2026-12-08; tried a clean between probe and
+build, the port's own `tools/um-arm64/config/docker.config` recipe, `ld.bfd` and
+LTO off. Build logs: the `ci-m1-logs` release on the repository.
 
 ## Known kernel-level gaps (from the port's own documentation)
 

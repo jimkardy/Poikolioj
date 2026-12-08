@@ -215,13 +215,16 @@ repos.
 
 ## What is needed next
 
-1. **Read the kernel linker error.** `.github/workflows/kernel-um-arm64.yml`
-   gets all the way to `arch/um/kernel/skas/stub_exe` and fails linking it. The
-   exact `ld.lld` message is only in the authenticated job log.
-2. **Let Actions write to the repo**, if the convenience commit-backs should
-   work: Settings → Actions → General → Workflow permissions → *Read and write*.
-   Without it, the arm64 installer log stays a job artifact.
-3. **A real phone test.** Nothing here has run on Android.
+1. **One kernel build fix.** The stub now links (needs
+   `STUB_EXE_LDFLAGS="-static -no-pie"` with `LLVM=1`); the build then stops in
+   `scripts/Makefile.vmlinux_a` with `No rule to make target 'built-in.a'`.
+   Evidence and every attempt so far are in [`docs/m1.md`](docs/m1.md).
+2. **A real phone test.** Nothing here has run on Android. The pasteable
+   seccomp-capability probe in [`docs/m1.md`](docs/m1.md) settles the one
+   question that decides whether the fast path (multi-CPU) works on your device.
+3. **Optional:** Settings → Actions → General → Workflow permissions → *Read and
+   write* would let the convenience commit-backs land. Logs no longer need it —
+   they are published to the `ci-m1-logs` release.
 
 ## Non-goals
 
