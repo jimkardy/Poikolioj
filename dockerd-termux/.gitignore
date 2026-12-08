@@ -31,3 +31,7 @@ run/
 *.pem
 *.key
 *.crt
+
+# Exceptions: build-failure evidence is documentation, not build output.
+!docs/m1-kernel-build-error.log
+!docs/install-test.ci.log

@@ -129,6 +129,21 @@ jobs:
           ls -l linux
           file linux
 
+      - name: Publish the build log on failure
+        if: failure()
+        # Job logs need auth to read; the repository does not. When the build
+        # breaks, put the evidence where a human (or an agent) can see it.
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          git checkout -B ci-m1-error origin/main
+          { echo "# kernel build failure — $(date -u +%FT%TZ)"; echo; echo '```'; tail -c 30000 kernel/linux/build.log 2>/dev/null || echo 'no build.log'; echo '```'; } > dockerd-termux/docs/m1-kernel-build-error.log
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add dockerd-termux/docs/m1-kernel-build-error.log
+          git commit -q -m "Record kernel build failure" || { echo "nothing to record"; exit 0; }
+          git push origin HEAD:main || echo "::warning::could not push the build log"
+
       - name: Measure (stripped and unstripped)
         run: |
           set -euo pipefail
