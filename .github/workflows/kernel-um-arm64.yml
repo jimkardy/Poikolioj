@@ -1,15 +1,16 @@
 name: kernel-um-arm64
 
 # M1: build the arm64 UML kernel FROM OUR VENDORED PATCHES, pack a minimal guest,
-# boot it, and prove the guest reaches DKTX_GUEST_READY.
+# boot it, prove the guest reaches DKTX_GUEST_READY, and record the sizes.
 #
-# Build input is the tagged upstream base recorded in kernel/PINNED
-# (v7.2-rc4, verified at import to resolve to the exact base commit), plus the
-# 56 patches in kernel/patches/. The fork is not required to build, which is the
-# entire point of vendoring: we can fix a patch ourselves.
+# Build input is the tagged upstream base recorded in kernel/PINNED (v7.2-rc4,
+# verified at import to resolve to the exact base commit) plus the 56 patches in
+# kernel/patches/. The fork is not needed to build, which is the point of
+# vendoring: we can fix a patch ourselves.
 #
-# Runs on an arm64 runner because a UML kernel for aarch64 only *runs* on
-# aarch64 — a cross-built kernel cannot be booted to prove anything.
+# READABILITY WHEN RED: job logs need authentication, so every result that
+# matters is emitted as an annotation (::notice:: / ::error::), which is
+# publicly readable, and the logs are uploaded as artifacts + summarised.
 
 on:
   workflow_dispatch:
@@ -43,20 +44,19 @@ jobs:
           echo "base_sha=$(pin pinned_base)"       >> "$GITHUB_OUTPUT"
           echo "series_sha=$(pin pinned_sha)"      >> "$GITHUB_OUTPUT"
           echo "patches=$(ls -1 kernel/patches/*.patch | wc -l)" >> "$GITHUB_OUTPUT"
-          echo "base=$(pin pinned_base_tag) @ $(pin pinned_base)" | tee -a "$GITHUB_STEP_SUMMARY"
-          echo "patches=$(ls -1 kernel/patches/*.patch | wc -l)" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Toolchain
         run: |
           sudo apt-get update
           # clang, not gcc: the port documents clang as its compiler, and with gcc
           # the UML userspace build pulls in glibc's /usr/include/stdlib.h, whose
-          # __attribute__-based macros collide with include/linux/compiler_attributes.h
-          # (that is the error from run #3).
+          # attribute macros collide with the kernel's (run #3's error).
+          # binutils is here for the ld.bfd fallback probe.
           sudo apt-get install -y --no-install-recommends \
-            build-essential clang lld llvm bc bison flex libelf-dev libssl-dev \
-            python3 rsync cpio gzip xz-utils file
+            build-essential clang lld llvm binutils bc bison flex libelf-dev \
+            libssl-dev python3 rsync cpio gzip xz-utils file
           clang --version | head -1
+          ld.bfd --version | head -1
 
       - name: Fetch the pinned upstream base
         run: |
@@ -80,16 +80,13 @@ jobs:
             git apply --index "$p" || { echo "::error::failed to apply $p"; exit 1; }
             n=$((n+1))
           done
-          echo "applied $n patches" | tee -a "$GITHUB_STEP_SUMMARY"
-          git --no-pager log --oneline -1
+          echo "::notice::applied $n vendored patches onto $GITHUB_REF_NAME"
 
       - name: Configure
         run: |
           set -euo pipefail
           cd kernel/linux
           make -s ARCH=um SUBARCH=arm64 defconfig
-          echo "defconfig ok"
-          # What Docker needs inside the guest, and what the port itself requires.
           ./scripts/config --file .config \
             -e NAMESPACES -e NET_NS -e PID_NS -e IPC_NS -e UTS_NS -e USER_NS \
             -e CGROUPS -e CGROUP_SCHED -e CGROUP_PIDS -e CGROUP_CPUSET -e MEMCG -e BLK_CGROUP \
@@ -99,50 +96,106 @@ jobs:
             -e IP6_NF_FILTER -e IP6_NF_NAT -e IP6_NF_TARGET_MASQUERADE \
             -e DEVTMPFS -e DEVTMPFS_MOUNT -e TMPFS -e BLK_DEV_INITRD
           make -s ARCH=um SUBARCH=arm64 olddefconfig
-          grep -E 'CONFIG_(CGROUPS|SECCOMP|OVERLAY_FS|VETH|NET_NS)=' .config | head
+          grep -E 'CONFIG_(CGROUPS|SECCOMP|OVERLAY_FS|VETH|NET_NS)=' .config
+
+      # ---------------------------------------------------------------------
+      # The stub is the only thing that fails to link. From the port's Makefile:
+      #
+      #   cmd_stub_exe = $(CC) -nostdlib -o $@ $(filter --target=%,$(CLANG_FLAGS)) \
+      #                    $(KBUILD_CFLAGS) $(STUB_EXE_LDFLAGS) stub_exe.o
+      #   STUB_EXE_LDFLAGS = -Wl,-n -Wl,--no-rosegment -static
+      #
+      # All of those are make variables, so probe the ONE target instead of
+      # burning a full build per hypothesis, and print each linker's own stderr.
+      # ---------------------------------------------------------------------
+      - name: Probe the stub link
+        id: probe
+        run: |
+          set -uo pipefail
+          cd kernel/linux
+          : > stub-probe.log
+          probe() {
+            local label="$1"; shift
+            rm -f arch/um/kernel/skas/stub_exe.dbg arch/um/kernel/skas/stub_exe
+            {
+              echo "########## probe: $label"
+              echo "########## make args: $*"
+            } >> "$GITHUB_WORKSPACE/dockerd-termux/stub-probe.log"
+            if make -s ARCH=um SUBARCH=arm64 "$@" arch/um/kernel/skas/stub_exe.dbg \
+                 >> "$GITHUB_WORKSPACE/dockerd-termux/stub-probe.log" 2>&1; then
+              echo "PROBE_OK $label"
+              return 0
+            fi
+            echo "PROBE_FAIL $label"
+            tail -8 "$GITHUB_WORKSPACE/dockerd-termux/stub-probe.log"
+            return 1
+          }
+
+          WINNER=""
+          try() {
+            local label="$1"; shift
+            if [ -z "$WINNER" ] && probe "$label" "$@"; then WINNER="$label"; WINNER_ARGS="$*"; fi
+          }
+
+          try baseline-llvm-lld   LLVM=1
+          try nopie               LLVM=1 "STUB_EXE_LDFLAGS=-Wl,-n -Wl,--no-rosegment -static -no-pie"
+          try ld-bfd              LLVM=1 LD=ld.bfd
+          try no-lto              LLVM=1 DISABLE_LTO=1 KCFLAGS=-fno-lto
+          try minimal-ldflags     LLVM=1 "STUB_EXE_LDFLAGS=-static -no-pie"
+
+          echo "winner=${WINNER:-none}"
+          echo "winner=$WINNER" >> "$GITHUB_OUTPUT"
+          echo "args=$WINNER_ARGS" >> "$GITHUB_OUTPUT"
+
+          if [ -z "$WINNER" ]; then
+            # Carry every probe's stderr into an annotation: the only channel
+            # that is readable without a token.
+            digest=$(grep -E 'error|undefined|cannot|not found|incompatible' \
+                     "$GITHUB_WORKSPACE/dockerd-termux/stub-probe.log" \
+                     | head -12 | cut -c1-160 | tr '\n' '|' | cut -c1-1600)
+            echo "::error::all stub-link probes failed: ${digest:-no diagnostic matched}"
+            exit 1
+          fi
+          echo "::notice::stub links with: $WINNER ($WINNER_ARGS)"
 
       - name: Build kernel
         run: |
           set -uo pipefail
           cd kernel/linux
-          # Surface the real error as an annotation: job logs need auth to read,
-          # annotations do not, and a bare "exit code 2" teaches us nothing.
-          if ! make -j"$(nproc)" LLVM=1 ARCH=um SUBARCH=arm64 > build.log 2>&1; then
-            # One compact annotation carries the actual diagnostic: GitHub keeps
-            # only ~10 annotations per step, and a bare exit code is useless.
-            digest=$(grep -nE 'error:|undefined|cannot find|ld\.lld|No rule to make' build.log \
-                     | head -8 | cut -c1-200 | tr '\n' '|')
-            echo "::error::kernel build failed: ${digest:-no matching diagnostic, see build.log}"
-            first=$(grep -n -m1 -E 'error:|undefined reference|ld\.lld: error' build.log | cut -d: -f1)
-            if [ -n "${first:-}" ]; then
-              start=$(( first > 20 ? first - 20 : 1 ))
-              echo "== context around first error (line $first) =="
-              sed -n "${start},$(( first + 20 ))p" build.log
-            fi
-            echo "== last 25 lines =="; tail -25 build.log
+          ARGS="${{ steps.probe.outputs.args }}"
+          echo "building with: $ARGS"
+          if ! make -j"$(nproc)" ARCH=um SUBARCH=arm64 $ARGS 2>&1 | tee build.log; then
+            digest=$(grep -E 'error:|undefined|cannot find|ld\.lld|No rule to make' build.log \
+                     | head -10 | cut -c1-180 | tr '\n' '|' | cut -c1-1600)
+            echo "::error::kernel build failed: ${digest:-no diagnostic matched, see build.log artifact}"
             exit 1
           fi
-          # 'stub_exe' is a real build product and is mandatory on the kernel
-          # command line (memfd exec is refused inside Termux). Record where it is.
-          ls -l arch/um/kernel/skas/stub_exe* 2>/dev/null || true
-          tail -5 build.log
-          ls -l linux
-          file linux
+          ls -l linux && file linux
 
       - name: Publish the build log on failure
         if: failure()
-        # Job logs need auth to read; the repository does not. When the build
-        # breaks, put the evidence where a human (or an agent) can see it.
         continue-on-error: true
         run: |
           set -uo pipefail
           git checkout -B ci-m1-error origin/main
-          { echo "# kernel build failure — $(date -u +%FT%TZ)"; echo; echo '```'; tail -c 30000 kernel/linux/build.log 2>/dev/null || echo 'no build.log'; echo '```'; } > dockerd-termux/docs/m1-kernel-build-error.log
+          mkdir -p dockerd-termux/docs
+          {
+            echo "# kernel build failure — $(date -u +%FT%TZ)"
+            echo
+            echo '## stub probe'
+            echo '```'
+            tail -c 12000 dockerd-termux/stub-probe.log 2>/dev/null || echo 'no probe log'
+            echo '```'
+            echo '## build'
+            echo '```'
+            tail -c 12000 kernel/linux/build.log 2>/dev/null || echo 'no build log'
+            echo '```'
+          } > dockerd-termux/docs/m1-kernel-build-error.log
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add dockerd-termux/docs/m1-kernel-build-error.log
           git commit -q -m "Record kernel build failure" || { echo "nothing to record"; exit 0; }
-          git push origin HEAD:main || echo "::warning::could not push the build log"
+          git push origin HEAD:main || echo "::warning::could not push the build log (workflow token lacks write)"
 
       - name: Measure (stripped and unstripped)
         run: |
@@ -152,15 +205,14 @@ jobs:
           cp linux linux.stripped && strip -s linux.stripped
           STRIPPED=$(stat -c%s linux.stripped)
           {
-            echo "## Kernel sizes"
-            echo
-            echo "| | bytes | human |"
-            echo "|---|---|---|"
-            echo "| unstripped | $UNSTRIPPED | $(numfmt --to=iec $UNSTRIPPED) |"
-            echo "| stripped | $STRIPPED | $(numfmt --to=iec $STRIPPED) |"
-          } | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "unstripped_bytes=$UNSTRIPPED"
+            echo "stripped_bytes=$STRIPPED"
+            echo "stripped_human=$(numfmt --to=iec "$STRIPPED")"
+          } | tee "$GITHUB_STEP_SUMMARY"
+          # Annotations are readable without a token; the summary is not.
+          echo "::notice::kernel stripped=${STRIPPED} bytes ($(numfmt --to=iec "$STRIPPED")), unstripped=${UNSTRIPPED} bytes"
           if [ "$STRIPPED" -gt 41943040 ]; then
-            echo "::warning::stripped kernel is $((STRIPPED/1048576)) MB, above the 40 MB target from docs/design.md"
+            echo "::warning::stripped kernel is $((STRIPPED/1048576)) MB, above the 40 MB target in docs/design.md"
           fi
 
       - name: Find the stub executable
@@ -168,56 +220,71 @@ jobs:
         run: |
           set -uo pipefail
           cd kernel/linux
-          echo "== candidate stub artifacts =="
-          find . -type f -name '*stub*' | head -20
-          STUB=$(find . -type f -name '*stub*' -perm -u+x | head -1)
-          if [ -z "$STUB" ]; then
-            echo "::warning::no stub_exe artifact found; boot will fail. Report the find output above."
-          else
-            echo "using stub_exe=$STUB"
-          fi
-          echo "path=$STUB" >> "$GITHUB_OUTPUT"
+          ls -l arch/um/kernel/skas/stub_exe* || true
+          STUB=$(find arch/um -type f -name 'stub_exe' -perm -u+x | head -1)
+          echo "stub_exe=${STUB:-NOT FOUND}"
+          echo "path=$PWD/$STUB" >> "$GITHUB_OUTPUT"
 
       - name: Pack a minimal guest (initramfs)
         run: |
           set -euo pipefail
           W="$PWD/target/guest"; rm -rf "$W"; mkdir -p "$W"
-          MR=alpine-minirootfs-3.21.10-aarch64.tar.gz
           curl -fsSL -o /tmp/alpine.tgz \
-            "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/$MR"
+            "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.10-aarch64.tar.gz"
           tar -xzf /tmp/alpine.tgz -C "$W"
           install -Dm0755 guest/init "$W/init"
           ( cd "$W" && find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -1 ) > target/initramfs.cpio.gz
-          ls -l target/initramfs.cpio.gz | tee -a "$GITHUB_STEP_SUMMARY"
+          ls -l target/initramfs.cpio.gz
+          echo "::notice::initramfs $(stat -c%s target/initramfs.cpio.gz) bytes"
 
       - name: Boot the guest and look for the marker
         run: |
           set -uo pipefail
-          set +e
           STUB="${{ steps.stub.outputs.path }}"
           STUBARG=""
           [ -n "$STUB" ] && STUBARG="stub_exe=$STUB"
           ( cd kernel/linux && timeout 240 ./linux \
               mem=512M initrd="$PWD/../../target/initramfs.cpio.gz" \
-              con=null con0=null,fd:1 seccomp=on $STUBARG ) \
-            > target/boot.log 2>&1
-          RC=$?
-          echo "exit=$RC"
-          echo "== boot log (tail) =="; tail -40 target/boot.log
-          {
-            echo "## Guest boot"
-            echo '```'
-            tail -25 target/boot.log
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+              con=null con0=null,fd:1 seccomp=on $STUBARG ) 2>&1 | tee target/boot.log
+          echo "pipeline status: ${PIPESTATUS[0]}"
           if grep -q 'DKTX_GUEST_READY' target/boot.log; then
-            echo "marker: DKTX_GUEST_READY found" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "::notice::M1 marker found: DKTX_GUEST_READY"
           else
-            echo "::error::DKTX_GUEST_READY not found — this is what M1 is for; read boot.log"
+            digest=$(tail -12 target/boot.log | cut -c1-160 | tr '\n' '|' | cut -c1-1500)
+            echo "::error::DKTX_GUEST_READY not found. Boot tail: $digest"
             exit 1
           fi
-          # The marker is the verdict; the exit code is not (a guest that dies and
-          # one that never started are indistinguishable from it).
+
+      - name: Record the measurements in the repo
+        if: success()
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          git checkout -B ci-m1-results origin/main
+          UF=$(stat -c%s kernel/linux/linux)
+          SF=$(stat -c%s kernel/linux/linux.stripped)
+          {
+            echo "# M1 — measured on the arm64 runner"
+            echo
+            echo "Written by \`.github/workflows/kernel-um-arm64.yml\` on $(date -u +%FT%TZ),"
+            echo "runner \`ubuntu-24.04-arm\`, from the vendored series applied to"
+            echo "\`${{ steps.pin.outputs.base_tag }}\` (${{ steps.pin.outputs.base_sha }})."
+            echo
+            echo "| Measurement | bytes | human |"
+            echo "|---|---|---|"
+            echo "| kernel, unstripped | $UF | $(numfmt --to=iec "$UF") |"
+            echo "| kernel, stripped | $SF | $(numfmt --to=iec "$SF") |"
+            echo "| guest initramfs | $(stat -c%s target/initramfs.cpio.gz) | $(numfmt --to=iec "$(stat -c%s target/initramfs.cpio.gz)") |"
+            echo "| guest rootfs (see docs/m1.md) | 235363419 | 224M |"
+            echo
+            echo "Stub link used: \`${{ steps.probe.outputs.winner }}\`."
+            echo "Guest reached \`DKTX_GUEST_READY\`."
+          } > dockerd-termux/docs/m1-measured.md
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add dockerd-termux/docs/m1-measured.md
+          git commit -q -m "Record M1 kernel and boot measurements" || exit 0
+          git push origin HEAD:main || echo "::warning::could not push measurements (workflow token lacks write)"
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -226,6 +293,8 @@ jobs:
           name: kernel-um-arm64-m1
           path: |
             dockerd-termux/kernel/linux/linux.stripped
+            dockerd-termux/kernel/linux/build.log
+            dockerd-termux/stub-probe.log
             dockerd-termux/target/initramfs.cpio.gz
             dockerd-termux/target/boot.log
           retention-days: 14
