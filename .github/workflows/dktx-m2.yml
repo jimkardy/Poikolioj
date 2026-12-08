@@ -1,0 +1,235 @@
+name: dktx-m2
+
+# M2: build the runtime (kernel + guest rootfs), publish it, then boot it with
+# the real `dktx up` and prove the whole product: a stock `docker` CLI, on the
+# host side, over $PREFIX/var/run/docker.sock, running `hello-world`.
+#
+# WHAT THIS PROVES: the kernel boots, guest /init starts real dockerd, the serial
+# bridge carries the Docker API, and a container actually runs.
+# WHAT IT DOES NOT PROVE: anything about Android. This is an arm64 Ubuntu runner.
+# There is no app sandbox, no Termux prefix, no LMK, no Doze. A phone run is still
+# required, and the README says so.
+#
+# Artifacts are published to the `dktx-runtime` release because that is the only
+# write channel this repo's runner has (job logs and artifacts need auth).
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "dockerd-termux/src/main.rs"
+      - "dockerd-termux/guest/init"
+      - "dockerd-termux/scripts/build-rootfs.sh"
+      - "dockerd-termux/bin/**"
+      - ".github/workflows/dktx-m2.yml"
+
+permissions:
+  contents: write
+
+env:
+  KBUILD_BUILD_TIMESTAMP: "Thu Jan  1 00:00:00 UTC 1970"
+  KBUILD_BUILD_USER: dktx
+  KBUILD_BUILD_HOST: dktx-ci
+
+jobs:
+  build-runtime:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: dockerd-termux
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld llvm bc bison flex libelf-dev libssl-dev \
+            python3 cpio gzip file curl
+          clang --version | head -1
+
+      - name: Fetch the pinned kernel base and apply the series
+        run: |
+          set -euo pipefail
+          pin() { grep -E "^$1=" kernel/PINNED | head -1 | cut -d= -f2- | tr -d '"'; }
+          TAG="$(pin pinned_base_tag)"; URL="$(pin pinned_base_url)"; SHA="$(pin pinned_base)"
+          git init -q kernel/linux
+          git -C kernel/linux remote add origin "$URL"
+          git -C kernel/linux fetch -q --depth 1 origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          git -C kernel/linux checkout -q "$TAG"
+          [ "$(git -C kernel/linux rev-parse HEAD)" = "$SHA" ] || { echo "::error::pin mismatch"; exit 1; }
+          cd kernel/linux
+          n=0
+          for p in ../patches/*.patch; do git apply --index "$p"; n=$((n+1)); done
+          echo "::notice::applied $n patches"
+
+      - name: Configure and build the kernel (out of tree, as the port's harness does)
+        run: |
+          set -euo pipefail
+          O="$GITHUB_WORKSPACE/dockerd-termux/build"
+          mkdir -p "$O"
+          cd kernel/linux
+          make -s O="$O" ARCH=um SUBARCH=arm64 LLVM=1 defconfig
+          while IFS= read -r line; do
+            case "$line" in
+              CONFIG_*=y) ./scripts/config --file "$O/.config" -e "${line%%=*}" ;;
+              "# CONFIG_"*" is not set") s="${line#\# }"; ./scripts/config --file "$O/.config" -d "${s%% is not set}" ;;
+            esac
+          done < tools/um-arm64/config/docker.config
+          make -s O="$O" ARCH=um SUBARCH=arm64 LLVM=1 olddefconfig
+          make O="$O" ARCH=um SUBARCH=arm64 LLVM=1 -j"$(nproc)" \
+            STUB_EXE_LDFLAGS="-static -no-pie" linux 2>&1 | tail -20
+          echo "O=$O" >> "$GITHUB_ENV"
+
+      - name: Stage kernel + stub
+        run: |
+          set -euo pipefail
+          install -Dm0755 "$O/linux" target/dktx-kernel
+          cp "$O/linux" target/dktx-kernel.stripped && strip -s target/dktx-kernel.stripped
+          STUB=$(find "$O/arch/um" -type f -name 'stub_exe' -perm -u+x | head -1)
+          [ -n "$STUB" ] || { echo "::error::no stub_exe built"; exit 1; }
+          install -Dm0755 "$STUB" target/dktx-stub
+          {
+            echo "kernel_unstripped=$(stat -c%s target/dktx-kernel)"
+            echo "kernel_stripped=$(stat -c%s target/dktx-kernel.stripped)"
+            echo "stub=$(stat -c%s target/dktx-stub)"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Save the hello-world image for offline load
+        run: |
+          set -euo pipefail
+          docker pull hello-world >/dev/null
+          docker save hello-world -o target/hello-world.tar
+          echo "hello-world.tar=$(stat -c%s target/hello-world.tar) bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Build the guest rootfs (initramfs)
+        run: |
+          set -euo pipefail
+          # The stripped kernel is what ships; use it for the artifact set.
+          cp target/dktx-kernel.stripped target/dktx-kernel
+          ./scripts/build-rootfs.sh --out target/dktx-rootfs.cpio.gz --preload target/hello-world.tar
+          {
+            echo "rootfs=$(stat -c%s target/dktx-rootfs.cpio.gz)"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish the runtime release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd target
+          cp dktx-kernel dktx-kernel.asset
+          cp dktx-stub dktx-stub.asset
+          cp dktx-rootfs.cpio.gz dktx-rootfs.cpio.gz.asset
+          sha256sum dktx-kernel.asset dktx-stub.asset dktx-rootfs.cpio.gz.asset \
+            | sed 's/\.asset//' > SHA256SUMS
+          cat SHA256SUMS
+          TAG=dktx-runtime
+          gh release view "$TAG" >/dev/null 2>&1 \
+            || gh release create "$TAG" --title "dktx runtime (M2)" \
+                 --notes "Kernel + guest rootfs built from pinned sources. Not a distribution channel; dktx fetches and verifies these." \
+            || true
+          for f in dktx-kernel.asset dktx-stub.asset dktx-rootfs.cpio.gz.asset SHA256SUMS; do
+            out="${f%.asset}"
+            gh release upload "$TAG" "$f#$out" --clobber || gh release upload "$TAG" "$f" --clobber
+          done
+          echo "::notice::runtime published to release $TAG"
+
+  prove:
+    needs: build-runtime
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dktx the way a user does (committed binary, sha256-checked)
+        run: |
+          set -euo pipefail
+          PREFIX_TMP="$(mktemp -d)"
+          echo "PREFIX_TMP=$PREFIX_TMP" >> "$GITHUB_ENV"
+          TERMUX_VERSION=ci DKTX_PREFIX="$PREFIX_TMP" bash dockerd-termux/install.sh || {
+            echo "::error::installer failed"; exit 1; }
+          "$PREFIX_TMP/bin/dktx" --version | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Boot the engine, then run hello-world through the stock docker CLI
+        run: |
+          set -uo pipefail
+          LOG="$PWD/m2-transcript.log"
+          exec > >(tee "$LOG") 2>&1
+
+          export PATH="$PREFIX_TMP/bin:$PATH"
+          export DOCKER_HOST="unix://$PREFIX_TMP/var/run/docker.sock"
+          export DKTX_STATE_DIR="$PREFIX_TMP/var/lib/dktx"
+          export DKTX_SOCKET="$PREFIX_TMP/var/run/docker.sock"
+          mkdir -p "$DKTX_STATE_DIR"
+
+          echo "===== dktx up (cold boot, measured) ====="
+          START=$(date +%s%N)
+          setsid dktx up > up.log 2>&1 &
+          UP_PID=$!
+          ok=0
+          for i in $(seq 1 240); do
+            if dktx status --json 2>/dev/null | grep -q '"running":true'; then ok=1; break; fi
+            sleep 1
+          done
+          BOOT_MS=$(( ($(date +%s%N) - START) / 1000000 ))
+          echo "cold boot: ${BOOT_MS} ms"
+          echo "boot_ms=$BOOT_MS" >> "$GITHUB_ENV"
+          [ "$ok" = 1 ] || { echo "::error::dktx up never reported running"; tail -60 up.log; exit 1; }
+
+          echo "===== dktx status ====="
+          dktx status
+
+          echo "===== docker version (stock CLI) ====="
+          docker version || { echo "::error::docker version failed"; exit 1; }
+
+          echo "===== docker load (a ~12 KiB image streamed through the bridge) ====="
+          # Save with the runner's own daemon, load through OUR socket: this
+          # exercises the bridge with a real upload, not just GETs.
+          docker pull hello-world >/dev/null
+          docker save hello-world -o /tmp/hello.tar
+          docker load -i /tmp/hello.tar || echo "(load failed; image is preloaded in the rootfs)"
+
+          echo "===== docker run --rm --network none hello-world ====="
+          OUT=$(docker run --rm --network none hello-world 2>&1)
+          RC=$?
+          echo "$OUT"
+          echo "$OUT" > hello.out
+          if echo "$OUT" | grep -q 'Hello from Docker'; then
+            echo "::notice::hello-world printed its message"
+          else
+            echo "::error::hello-world did not print its message (rc=$RC)"
+          fi
+
+          echo "===== dktx down ====="
+          dktx down || true
+          if grep -q 'Hello from Docker' hello.out; then exit 0; else exit 1; fi
+
+      - name: Publish the transcript
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          [ -f m2-transcript.log ] || exit 0
+          cp m2-transcript.log /tmp/m2.log
+          # Keep the measured boot time visible without reading a job log.
+          grep -E 'cold boot:|Hello from Docker|Server: Docker Engine' /tmp/m2.log >> "$GITHUB_STEP_SUMMARY" || true
+          gh release view ci-m1-logs >/dev/null 2>&1 \
+            || gh release create ci-m1-logs --title "CI logs (M1)" --notes "Machine-readable logs." || true
+          gh release upload ci-m1-logs /tmp/m2.log#m2-transcript.log --clobber || true
+
+      - name: Commit the transcript into docs/
+        if: always()
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          [ -f m2-transcript.log ] || exit 0
+          cp m2-transcript.log dockerd-termux/docs/m2-ci.log
+          git config user.name "dktx ci"
+          git config user.email "ci@dktx.invalid"
+          git add dockerd-termux/docs/m2-ci.log
+          git commit -q -m "M2: record the end-to-end transcript from the arm64 runner" || exit 0
+          git push || true

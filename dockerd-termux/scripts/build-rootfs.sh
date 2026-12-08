@@ -1,90 +1,92 @@
 #!/bin/bash
-# build-rootfs.sh — build the guest rootfs image for dktx.
+# build-rootfs.sh — build the guest root filesystem for dktx.
 #
-# Produces a single ext4 image containing:
-#   Alpine base + containerd + dockerd + runc (UPSTREAM static binaries)
-#   + guest/init + /etc/dktx-version
+# M2 packaging: a gzipped cpio initramfs that IS the guest root. The content is
+# the same 224.5 MiB set measured in docs/m1.md (Alpine + upstream containerd,
+# dockerd, runc, docker CLI) plus `guest/init` and the dktx binary that runs the
+# serial relay inside the guest.
 #
-# Why upstream static binaries and not Termux packages: Termux's Go toolchain
-# rewrites execve() into /system/bin/linker64, which destroys runc's
-# /proc/self/exe re-exec. Never use a Termux-built runc.
+# Why an initramfs and not an ext4 image: UML's ubd device needs a block file and
+# a mount, the initramfs path is already proven to boot in CI, and it removes two
+# failure modes (ubd lock, sparse-image transfer). Cost: the root lives in guest
+# RAM, so it is not persistent and it counts against `mem=`.
 #
-# The image is written OUTSIDE the repo (default: /data/dktx) and is never
-# committed. Keep the working copy lean.
+# Usage:
+#   ./scripts/build-rootfs.sh [--out FILE] [--preload IMAGE.tar] [--no-preload]
 #
-# Usage: ./scripts/build-rootfs.sh [--out /data/dktx/dktx-rootfs.ext4] [--size 1G]
-# Requires: root (or sudo) for losetup/mkfs/mount, or run on a Linux host/CI.
+# Requires: curl, tar, cpio, gzip, and root (sudo) only to set ownership inside
+# the image. Runs on any aarch64 Linux host or CI runner.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-OUT="${DKTX_ROOTFS_OUT:-/data/dktx/dktx-rootfs.ext4}"
-SIZE="${DKTX_ROOTFS_SIZE:-1G}"
+OUT="${DKTX_ROOTFS_OUT:-target/dktx-rootfs.cpio.gz}"
 ALPINE_BRANCH="${ALPINE_BRANCH:-3.21}"
+ALPINE_VER="${ALPINE_VER:-3.21.10}"
 CONTAINERD_VER="${CONTAINERD_VER:-1.7.24}"
 RUNC_VER="${RUNC_VER:-1.1.15}"
 DOCKER_VER="${DOCKER_VER:-27.4.1}"
 SUDO="${SUDO:-sudo}"
+PRELOAD="${DKTX_PRELOAD:-}"
+DKTXD_DST="${DKTXD_DST:-bin/dktx-aarch64}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --out)  shift; OUT="${1:?--out needs a path}" ;;
-        --size) shift; SIZE="${1:?--size needs a value}" ;;
-        -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+        --out)      shift; OUT="${1:?--out needs a path}" ;;
+        --preload)  shift; PRELOAD="${1:?--preload needs a file}" ;;
+        --no-preload) PRELOAD="" ;;
+        -h|--help)  sed -n '2,22p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
     shift
 done
 
-for t in curl tar sha256sum mkfs.ext4 mount umount; do
+for t in curl tar cpio gzip sha256sum; do
     command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 1; }
 done
 
 WORK="$(mktemp -d)"
-cleanup() {
-    "$SUDO" umount "$WORK/root" 2>/dev/null || true
-    rm -rf "$WORK"
-}
-trap cleanup EXIT
+trap 'rm -rf "$WORK"' EXIT
+ROOT="$WORK/root"
+mkdir -p "$ROOT"
 
-echo "==> alpine minirootfs ($ALPINE_BRANCH)"
-MR="alpine-minirootfs-${ALPINE_BRANCH%.*}.0-aarch64.tar.gz"
-# Alpine publishes a directory listing and .sha256 sidecars; versions move, so
-# resolve at build time and record what we used.
-curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_BRANCH%.*}/releases/aarch64/latest-releases.yaml" \
-    > "$WORK/releases.yaml"
-mkdir -p "$WORK/root"
+echo "==> alpine minirootfs $ALPINE_VER"
 curl -fsSL -o "$WORK/alpine.tar.gz" \
-    "https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_BRANCH%.*}/releases/aarch64/$MR"
-"$SUDO" tar -xzf "$WORK/alpine.tar.gz" -C "$WORK/root" --numeric-owner
+    "https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_BRANCH}/releases/aarch64/alpine-minirootfs-${ALPINE_VER}-aarch64.tar.gz"
+"$SUDO" tar -xzf "$WORK/alpine.tar.gz" -C "$ROOT" --numeric-owner
 
-echo "==> containerd $CONTAINERD_VER, runc $RUNC_VER, docker $DOCKER_VER (upstream static)"
+echo "==> containerd $CONTAINERD_VER, runc $RUNC_VER, docker CLI+daemon $DOCKER_VER (upstream static)"
 curl -fsSL "https://github.com/containerd/containerd/releases/download/v${CONTAINERD_VER}/containerd-${CONTAINERD_VER}-linux-arm64.tar.gz" \
-    | "$SUDO" tar -xz -C "$WORK/root" --strip-components=1
+    | "$SUDO" tar -xz -C "$ROOT" --strip-components=1
 curl -fsSL -o "$WORK/runc" "https://github.com/opencontainers/runc/releases/download/v${RUNC_VER}/runc.arm64"
 curl -fsSL -o "$WORK/docker.tgz" "https://download.docker.com/linux/static/stable/aarch64/docker-${DOCKER_VER}.tgz"
 tar -xzf "$WORK/docker.tgz" -C "$WORK"
-"$SUDO" install -Dm0755 "$WORK/docker/dockerd" "$WORK/root/usr/bin/dockerd"
-"$SUDO" install -Dm0755 "$WORK/docker/docker"  "$WORK/root/usr/bin/docker"
-"$SUDO" install -Dm0755 "$WORK/runc"           "$WORK/root/usr/bin/runc"
+"$SUDO" install -Dm0755 "$WORK/docker/dockerd" "$ROOT/usr/bin/dockerd"
+"$SUDO" install -Dm0755 "$WORK/docker/docker"  "$ROOT/usr/bin/docker"
+"$SUDO" install -Dm0755 "$WORK/runc"           "$ROOT/usr/bin/runc"
 
-echo "==> guest init"
-"$SUDO" install -Dm0755 guest/init "$WORK/root/init"
-{ echo "alpine=$ALPINE_BRANCH"; echo "containerd=$CONTAINERD_VER";
-  echo "runc=$RUNC_VER"; echo "docker=$DOCKER_VER"; } | "$SUDO" tee "$WORK/root/etc/dktx-version" >/dev/null
+echo "==> guest init + relay binary"
+"$SUDO" install -Dm0755 guest/init "$ROOT/init"
+if [ -x "$DKTXD_DST" ]; then
+    "$SUDO" install -Dm0755 "$DKTXD_DST" "$ROOT/usr/bin/dktx"
+else
+    echo "WARNING: $DKTXD_DST missing; the guest will have no serial relay" >&2
+fi
 
-echo "==> mkfs.ext4 $OUT ($SIZE)"
+if [ -n "$PRELOAD" ] && [ -f "$PRELOAD" ]; then
+    echo "==> preloaded image: $PRELOAD ($(stat -c%s "$PRELOAD") bytes)"
+    "$SUDO" install -Dm0644 "$PRELOAD" "$ROOT/opt/dktx-preload.tar"
+fi
+
+{ echo "alpine=$ALPINE_VER"; echo "containerd=$CONTAINERD_VER";
+  echo "runc=$RUNC_VER"; echo "docker=$DOCKER_VER";
+  echo "dktx=$(cd "$(dirname "$DKTXD_DST")" && cat SHA256SUMS 2>/dev/null | head -1 || true)"; } \
+    | "$SUDO" tee "$ROOT/etc/dktx-version" >/dev/null
+
 mkdir -p "$(dirname "$OUT")"
-rm -f "$OUT"
-truncate -s "$SIZE" "$OUT"
-mkfs.ext4 -q -F -L dktx-rootfs "$OUT"
-mkdir -p "$WORK/mnt"
-"$SUDO" mount -o loop "$OUT" "$WORK/mnt"
-"$SUDO" cp -a "$WORK/root/." "$WORK/mnt/"
-# Docker's data-root lives on this image; the guest mounts it and dockerd uses it.
-"$SUDO" mkdir -p "$WORK/mnt/var/lib/docker" "$WORK/mnt/var/lib/containerd"
-"$SUDO" umount "$WORK/mnt"
+echo "==> packing initramfs"
+( cd "$ROOT" && find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -1 ) > "$OUT"
 
 echo "==> done: $OUT"
+stat -c '    %s bytes' "$OUT"
 sha256sum "$OUT"
-echo "    Sizes matter: report kernel+rootfs totals in docs/design.md §8."

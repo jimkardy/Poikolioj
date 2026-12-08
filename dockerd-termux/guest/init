@@ -1,36 +1,33 @@
 #!/bin/sh
-# dktx guest /init — PID 1 inside the UML guest (STUB, M1)
+# dktx guest /init — PID 1 inside the UML guest (M2)
 #
 # Runs as guest root. This is a REAL kernel, so everything here is a real kernel
-# operation: cgroup2, tmpfs, overlayfs, veth, netfilter.
+# operation: cgroup2, tmpfs, namespaces, and the real dockerd/containerd/runc.
 #
 # Rules learned the hard way (docs/design.md §2.2, feasibility §5):
 #   * mount cgroup2 BEFORE dockerd or the daemon has no controllers
 #   * never `exit` — that hangs the UML process; always `poweroff -f`
-#   * bring up `lo`, then `vec0` (the userspace transport); do not
-#     `ip addr add 127.0.0.1/8 dev lo` blindly, it is already assigned
 #   * no distribution init as PID 1; OpenRC as PID 1 hangs under this port
 #   * no interactive console reads: this script must never block on stdin
 #
-# Nothing below starts dockerd yet. M1 gets a shell and a marker; M2 starts the
-# engine.
+# The readiness marker is printed ONLY after `docker version` answers, so the
+# host's "guest is up" means "the engine answers", not "the kernel printed
+# something". The engine is what the user came for.
 
 set -eu
 
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
-readiness() {
-    # The host supervisor waits for this exact marker on the console stream.
-    # It is the ONLY readiness signal: an exit code or an open port is not one.
-    printf 'DKTX_GUEST_READY version=%s\n' "${DKTX_GUEST_VERSION:-dev}"
-}
+DOCKER_SOCK=/run/docker.sock
 
 fatal() {
     printf 'DKTX_GUEST_FAIL reason=%s\n' "$1"
-    # Tell the host we are done, then leave in the only way UML survives.
+    if [ -f /run/dockerd.log ]; then
+        printf 'DKTX_GUEST_LOG dockerd:\n'
+        tail -n 40 /run/dockerd.log || true
+    fi
     poweroff -f
-    # If poweroff is missing, do not spin forever.
     exec sleep 86400
 }
 
@@ -38,12 +35,75 @@ mount -t proc     none /proc    2>/dev/null || true
 mount -t sysfs    none /sys     2>/dev/null || true
 mount -t devtmpfs none /dev     2>/dev/null || true
 mount -t tmpfs    none /run     || fatal tmpfs-run
-mkdir -p /run/containerd /run/docker /var/run /var/lib/docker /sys/fs/cgroup
+mkdir -p /run/containerd /run/docker /var/run /var/lib/docker /var/lib/containerd
+mkdir -p /sys/fs/cgroup
 mount -t cgroup2  none /sys/fs/cgroup || fatal cgroup2
+mkdir -p /dev/pts && mount -t devpts none /dev/pts 2>/dev/null || true
 
-# Guest image version marker, written by scripts/build-rootfs.sh.
 DKTX_GUEST_VERSION="$(cat /etc/dktx-version 2>/dev/null || echo dev)"
+printf 'DKTX_BOOT version=%s\n' "$DKTX_GUEST_VERSION"
 
-# --- M1 stops here: prove the kernel, print the marker, stay alive -----------
-readiness
+# The bridge device: UML's serial line 0 is /dev/ttyS0, wired to the host by
+# `ssl0=fd:0`. Put it in raw mode now, so no line discipline ever touches the
+# frames. (`stty` is busybox here.)
+for dev in /dev/ttyS0 /dev/tty/0 /dev/ttys0; do
+    if [ -c "$dev" ]; then
+        stty -F "$dev" raw -echo -crtscts 2>/dev/null || true
+        printf 'DKTX_SERIAL device=%s\n' "$dev"
+        DKTX_SERIAL_DEV="$dev"
+        break
+    fi
+done
+
+# --- engine -----------------------------------------------------------------
+# dockerd starts containerd itself (it execs `containerd` from PATH), which is
+# fewer moving parts than matching their lifetimes by hand.
+#   --bridge=none / --iptables=false: there is no guest network yet (M4), and
+#       pretending otherwise makes every `docker run` fail at netns setup.
+#   --storage-driver=vfs: the guest root is a ramfs, which overlay2 dislikes.
+#       vfs copies layers, so it is slow and correct -- fine for M2.
+dockerd \
+    --host="unix://$DOCKER_SOCK" \
+    --data-root=/var/lib/docker \
+    --exec-root=/run/docker \
+    --pidfile=/run/docker.pid \
+    --bridge=none \
+    --iptables=false --ip6tables=false \
+    --storage-driver=vfs \
+    >/run/dockerd.log 2>&1 &
+
+i=0
+READY=0
+while [ "$i" -lt 60 ]; do
+    if docker -H "unix://$DOCKER_SOCK" version >/dev/null 2>&1; then
+        READY=1
+        break
+    fi
+    i=$((i + 1))
+    sleep 1
+done
+
+if [ "$READY" != 1 ]; then
+    fatal dockerd-not-answering
+fi
+
+# Preloaded image (offline: M2 has no guest networking). Built by CI.
+if [ -f /opt/dktx-preload.tar ]; then
+    if docker -H "unix://$DOCKER_SOCK" load -i /opt/dktx-preload.tar >/run/preload.log 2>&1; then
+        printf 'DKTX_PRELOAD ok\n'
+    else
+        printf 'DKTX_PRELOAD failed (see /run/preload.log)\n'
+    fi
+fi
+
+printf 'DKTX_GUEST_READY version=%s\n' "$DKTX_GUEST_VERSION"
+
+# --- the bridge -------------------------------------------------------------
+# One byte stream, framed, between this serial line and the real docker socket.
+if [ -n "${DKTX_SERIAL_DEV:-}" ] && [ -x /usr/bin/dktx ]; then
+    exec /usr/bin/dktx relay --device "$DKTX_SERIAL_DEV" --socket "$DOCKER_SOCK"
+fi
+
+printf 'DKTX_GUEST_FAIL reason=no-serial-device\n'
+poweroff -f
 exec sleep 86400
