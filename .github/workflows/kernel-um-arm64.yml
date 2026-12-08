@@ -108,13 +108,23 @@ jobs:
           # Surface the real error as an annotation: job logs need auth to read,
           # annotations do not, and a bare "exit code 2" teaches us nothing.
           if ! make -j"$(nproc)" LLVM=1 ARCH=um SUBARCH=arm64 > build.log 2>&1; then
-            echo "::error::kernel build failed; first errors below"
-            grep -m8 -E 'error:|Error [0-9]+|No rule to make' build.log | while IFS= read -r line; do
-              echo "::error::$line"
-            done
-            echo "== last 40 lines =="; tail -40 build.log
+            # One compact annotation carries the actual diagnostic: GitHub keeps
+            # only ~10 annotations per step, and a bare exit code is useless.
+            digest=$(grep -nE 'error:|undefined|cannot find|ld\.lld|No rule to make' build.log \
+                     | head -8 | cut -c1-200 | tr '\n' '|')
+            echo "::error::kernel build failed: ${digest:-no matching diagnostic, see build.log}"
+            first=$(grep -n -m1 -E 'error:|undefined reference|ld\.lld: error' build.log | cut -d: -f1)
+            if [ -n "${first:-}" ]; then
+              start=$(( first > 20 ? first - 20 : 1 ))
+              echo "== context around first error (line $first) =="
+              sed -n "${start},$(( first + 20 ))p" build.log
+            fi
+            echo "== last 25 lines =="; tail -25 build.log
             exit 1
           fi
+          # 'stub_exe' is a real build product and is mandatory on the kernel
+          # command line (memfd exec is refused inside Termux). Record where it is.
+          ls -l arch/um/kernel/skas/stub_exe* 2>/dev/null || true
           tail -5 build.log
           ls -l linux
           file linux
