@@ -46,7 +46,16 @@ for t in curl tar cpio gzip sha256sum; do
 done
 
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+# Files inside are root-owned (installed with sudo). A plain `rm -rf` as a
+# non-root user fails, and with `set -e` that turns a SUCCESSFUL build into a
+# non-zero exit -- which is exactly how the first dktx-m2 run failed at the end
+# of this script. Retry with sudo, and never let cleanup decide the exit code.
+cleanup() {
+    rm -rf "$WORK" 2>/dev/null && return 0
+    "$SUDO" rm -rf "$WORK" 2>/dev/null || true
+    return 0
+}
+trap cleanup EXIT
 ROOT="$WORK/root"
 mkdir -p "$ROOT"
 

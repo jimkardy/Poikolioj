@@ -106,13 +106,31 @@ jobs:
 
       - name: Build the guest rootfs (initramfs)
         run: |
-          set -euo pipefail
+          set -uo pipefail
           # The stripped kernel is what ships; use it for the artifact set.
           cp target/dktx-kernel.stripped target/dktx-kernel
-          ./scripts/build-rootfs.sh --out target/dktx-rootfs.cpio.gz --preload target/hello-world.tar
-          {
-            echo "rootfs=$(stat -c%s target/dktx-rootfs.cpio.gz)"
-          } | tee -a "$GITHUB_STEP_SUMMARY"
+          if bash -x scripts/build-rootfs.sh --out target/dktx-rootfs.cpio.gz \
+               --preload target/hello-world.tar > /tmp/rootfs.log 2>&1; then
+            echo "::notice::rootfs $(stat -c%s target/dktx-rootfs.cpio.gz) bytes"
+            { echo "rootfs=$(stat -c%s target/dktx-rootfs.cpio.gz)"; } | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::rootfs build failed; /tmp/rootfs.log is on the ci-m1-logs release"
+            tail -25 /tmp/rootfs.log
+            exit 1
+          fi
+
+      - name: Publish build logs (always)
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          [ -f /tmp/rootfs.log ] && cp /tmp/rootfs.log /tmp/rootfs-build.log || true
+          gh release view ci-m1-logs >/dev/null 2>&1 \
+            || gh release create ci-m1-logs --title "CI logs (M1)" --notes "Machine-readable logs." || true
+          [ -f /tmp/rootfs-build.log ] && gh release upload ci-m1-logs /tmp/rootfs-build.log#rootfs-build.log --clobber || true
+          echo "::notice::build logs published"
 
       - name: Publish the runtime release
         env:
