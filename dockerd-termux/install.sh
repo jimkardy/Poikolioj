@@ -1,7 +1,7 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # dktx installer — a real Docker Engine for Termux.
 #
-#   curl -fsSL https://raw.githubusercontent.com/jimkardy/Poikolioj/main/dockerd-termux/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/jimkardy/dktx/main/dockerd-termux/install.sh | bash
 #
 # Installs a prebuilt aarch64 binary into $PREFIX/bin. No compiler, no root,
 # no sudo. Re-running upgrades in place. Every download is checked against the
@@ -14,7 +14,7 @@
 
 set -euo pipefail
 
-REPO="jimkardy/Poikolioj"
+REPO="jimkardy/dktx"
 REF="${DKTX_VERSION:+v$DKTX_VERSION}"; REF="${REF:-main}"
 BASE="https://raw.githubusercontent.com/$REPO/$REF/dockerd-termux"
 PREFIX="${DKTX_PREFIX:-${PREFIX:-}}"

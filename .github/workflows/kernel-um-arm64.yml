@@ -8,6 +8,12 @@ name: kernel-um-arm64
 # kernel/patches/. The fork is not needed to build, which is the point of
 # vendoring: we can fix a patch ourselves.
 #
+# The build shape follows the port's own harness (tools/um-arm64/harness/build.sh,
+# added by patch 0034): OUT-OF-TREE with O=, explicit `linux` target, fixed
+# KBUILD_BUILD_* for reproducibility. In-tree builds produced
+# "No rule to make target 'built-in.a'" in scripts/Makefile.vmlinux_a (runs #8,
+# #9); the harness never builds in-tree, so we stop too.
+#
 # HOW TO READ A RED RUN WITHOUT A TOKEN — this matters, so it is written down:
 #   job logs need auth; artifacts need auth; `git push` to main is blocked by
 #   branch protection; but releases ARE writable by the runner token, and a
@@ -22,6 +28,15 @@ on:
       - "dockerd-termux/kernel/PINNED"
       - "dockerd-termux/guest/init"
       - ".github/workflows/kernel-um-arm64.yml"
+
+env:
+  # Reproducible builds, and it keeps the version string out of the diff.
+  KBUILD_BUILD_TIMESTAMP: "Thu Jan  1 00:00:00 UTC 1970"
+  KBUILD_BUILD_USER: dktx
+  KBUILD_BUILD_HOST: dktx-ci
+  # Known-good stub link (see docs/m1.md): the port's own
+  # `-Wl,-n -Wl,--no-rosegment -static` fails under lld.
+  STUB_EXE_LDFLAGS: "-static -no-pie"
 
 jobs:
   build-and-boot:
@@ -50,12 +65,11 @@ jobs:
         run: |
           sudo apt-get update
           # clang, not gcc: with gcc the UML userspace build pulls glibc's
-          # stdlib.h into kernel headers and dies (run #3). binutils is for the
-          # ld.bfd fallback probe.
+          # stdlib.h into kernel headers and dies (run #3).
           sudo apt-get install -y --no-install-recommends \
             build-essential clang lld llvm binutils bc bison flex libelf-dev \
             libssl-dev python3 rsync cpio gzip xz-utils file
-          clang --version | head -1; ld.bfd --version | head -1
+          clang --version | head -1
 
       - name: Fetch the pinned upstream base
         run: |
@@ -80,129 +94,77 @@ jobs:
           done
           echo "::notice::applied $n vendored patches"
 
-      - name: Configure
+      - name: Configure (out of tree)
+        id: conf
         run: |
           set -euo pipefail
+          O="$GITHUB_WORKSPACE/dockerd-termux/build"
+          mkdir -p "$O"
+          echo "O=$O" >> "$GITHUB_OUTPUT"
           cd kernel/linux
-          # Use the port's OWN documented recipe and its vetted Docker config
-          # fragment, rather than a hand-rolled symbol list: the fragment is a
-          # line-by-line response to moby's check-config.sh and documents why
-          # each group exists. It arrives with the patches, so it is ours to fix.
-          make -s ARCH=um SUBARCH=arm64 LLVM=1 defconfig
-          ./scripts/kconfig/merge_config.sh -m -O . .config \
-            tools/um-arm64/config/docker.config
-          make -s ARCH=um SUBARCH=arm64 LLVM=1 olddefconfig
+          make -s O="$O" ARCH=um SUBARCH=arm64 LLVM=1 defconfig
+          # Apply the port's vetted Docker fragment. It is a line-by-line answer
+          # to moby's contrib/check-config.sh, so it is the right source of truth
+          # for these symbols; applied by hand because merge_config.sh does not
+          # play well with O=.
+          while IFS= read -r line; do
+            case "$line" in
+              CONFIG_*=y)  ./scripts/config --file "$O/.config" -e "${line%%=*}" ;;
+              "# CONFIG_"*" is not set") s="${line#\# }"; ./scripts/config --file "$O/.config" -d "${s%% is not set}" ;;
+            esac
+          done < tools/um-arm64/config/docker.config
+          make -s O="$O" ARCH=um SUBARCH=arm64 LLVM=1 olddefconfig
           echo "--- docker-relevant symbols ---"
-          grep -E '^CONFIG_(NAMESPACES|NET_NS|PID_NS|USER_NS|CGROUPS|MEMCG|CGROUP_PIDS|SECCOMP|OVERLAY_FS|VETH|BRIDGE|NF_NAT|NETFILTER_XTABLES)=' .config | sort
-
-      # ---------------------------------------------------------------------
-      # The stub is the only thing that failed to link. From the port's Makefile:
-      #
-      #   cmd_stub_exe = $(CC) -nostdlib -o $@ $(filter --target=%,$(CLANG_FLAGS)) \
-      #                    $(KBUILD_CFLAGS) $(STUB_EXE_LDFLAGS) stub_exe.o
-      #   STUB_EXE_LDFLAGS = -Wl,-n -Wl,--no-rosegment -static
-      #
-      # Every term is a make variable, so probe that ONE target per variant
-      # instead of burning a full build on each hypothesis. Each variant gets its
-      # own log file, published afterwards to the ci-m1-logs release.
-      # ---------------------------------------------------------------------
-      - name: Probe the stub link
-        id: probe
-        run: |
-          set -uo pipefail
-          cd kernel/linux
-          WINNER=""; WINNER_ARGS=""
-          OUT="$GITHUB_WORKSPACE/dockerd-termux"
-
-          # NOTE: 'arch/um/kernel/skas/stub_exe.dbg' is NOT a top-level make
-          # target (run #7 proved it: "No rule to make target", all five
-          # variants, unchanged error). The directory target 'arch/um/' does
-          # descend and does run cmd_stub_exe, which is what we need to exercise.
-          p() {
-            local label="$1"; shift
-            [ -n "$WINNER" ] && return 0
-            rm -f arch/um/kernel/skas/stub_exe.dbg arch/um/kernel/skas/stub_exe
-            local log="$OUT/stub-probe-$label.log"
-            { echo "### variant: $label"; echo "### make args: $*"; } > "$log"
-            make -s ARCH=um SUBARCH=arm64 "$@" arch/um/ >> "$log" 2>&1 || true
-            if [ -s arch/um/kernel/skas/stub_exe ]; then
-              WINNER="$label"; WINNER_ARGS="$*"
-              echo "PROBE_OK $label"; echo "::notice::stub links with $label"
-              file arch/um/kernel/skas/stub_exe | cut -c1-160
-            else
-              local why
-              why=$(grep -aE 'error|undefined|cannot|incompatible|No rule|not found' "$log" | head -1 | cut -c1-220 || true)
-              why=${why:-$(tail -1 "$log" | cut -c1-220)}
-              echo "PROBE_FAIL $label :: ${why:-no diagnostic}"
-              echo "::error::probe $label failed: ${why:-no diagnostic captured}"
-            fi
-          }
-
-          p baseline-llvm-lld LLVM=1
-          p nopie            LLVM=1 "STUB_EXE_LDFLAGS=-Wl,-n -Wl,--no-rosegment -static -no-pie"
-          p ld-bfd           LLVM=1 LD=ld.bfd
-          p no-lto           LLVM=1 DISABLE_LTO=1 KCFLAGS=-fno-lto
-          p minimal-ldflags  LLVM=1 "STUB_EXE_LDFLAGS=-static -no-pie"
-
-          echo "winner=${WINNER:-none}"
-          echo "winner=$WINNER" >> "$GITHUB_OUTPUT"
-          echo "args=$WINNER_ARGS" >> "$GITHUB_OUTPUT"
-
-          # The probe built arch/um/ with variant flags and left .cmd files
-          # behind. Starting the full build from that mixed state produced
-          # "No rule to make target 'built-in.a'" (run #8). Clean first; the
-          # config is kept (that is `clean`, not `mrproper`).
-          make -s ARCH=um SUBARCH=arm64 "$@" clean >/dev/null 2>&1 || true
-          make -s ARCH=um SUBARCH=arm64 clean >/dev/null 2>&1 || true
-          if [ -z "$WINNER" ]; then
-            echo "::error::no stub-link variant worked; per-variant logs are on the ci-m1-logs release"
-            exit 1
-          fi
-          echo "::notice::stub links with: $WINNER ($WINNER_ARGS)"
+          grep -E '^CONFIG_(NAMESPACES|NET_NS|PID_NS|USER_NS|CGROUPS|MEMCG|CGROUP_PIDS|SECCOMP|OVERLAY_FS|VETH|BRIDGE|NF_NAT|NETFILTER_XTABLES)=' "$O/.config" | sort
 
       - name: Build kernel
         run: |
           set -uo pipefail
+          O="${{ steps.conf.outputs.O }}"
           cd kernel/linux
-          ARGS="${{ steps.probe.outputs.args }}"
-          echo "building with: $ARGS"
-          if ! make -j"$(nproc)" ARCH=um SUBARCH=arm64 $ARGS 2>&1 | tee build.log; then
-            echo "::error::kernel build failed after the stub linked; see build.log on the ci-m1-logs release"
+          # `linux` is what the harness builds; the default `all` target is what
+          # used to die in scripts/Makefile.vmlinux_a.
+          if make O="$O" ARCH=um SUBARCH=arm64 LLVM=1 -j"$(nproc)" linux 2>&1 | tee "$O/build.log"; then
+            echo "::notice::kernel build succeeded"
+          else
+            echo "::error::kernel build failed; build.log is published to the ci-m1-logs release"
+            echo "--- last 40 lines ---"
+            tail -40 "$O/build.log"
             exit 1
           fi
-          ls -l linux && file linux
+          ls -l "$O/linux"; file "$O/linux"
 
       - name: Measure (stripped and unstripped)
         run: |
           set -euo pipefail
-          cd kernel/linux
-          UNSTRIPPED=$(stat -c%s linux)
-          cp linux linux.stripped && strip -s linux.stripped
-          STRIPPED=$(stat -c%s linux.stripped)
+          O="${{ steps.conf.outputs.O }}"
+          UNSTRIPPED=$(stat -c%s "$O/linux")
+          cp "$O/linux" "$O/linux.stripped" && strip -s "$O/linux.stripped"
+          STRIPPED=$(stat -c%s "$O/linux.stripped")
           {
-            echo "unstripped_bytes=$UNSTRIPPED"
-            echo "stripped_bytes=$STRIPPED"
-            echo "stripped_human=$(numfmt --to=iec "$STRIPPED")"
-          } | tee "$GITHUB_STEP_SUMMARY"
+            echo "### kernel sizes"
+            echo ""
+            echo "| | bytes | human |"
+            echo "|---|---|---|"
+            echo "| unstripped | $UNSTRIPPED | $(numfmt --to=iec "$UNSTRIPPED") |"
+            echo "| stripped | $STRIPPED | $(numfmt --to=iec "$STRIPPED") |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
           echo "::notice::kernel stripped=${STRIPPED}B ($(numfmt --to=iec "$STRIPPED")), unstripped=${UNSTRIPPED}B"
+          mkdir -p target
           {
             echo "kernel_unstripped_bytes=$UNSTRIPPED"
             echo "kernel_stripped_bytes=$STRIPPED"
-            echo "stub_link_variant=${{ steps.probe.outputs.winner }}"
-          } > target/m1-sizes.txt
-          if [ "$STRIPPED" -gt 41943040 ]; then
-            echo "::warning::stripped kernel is $((STRIPPED/1048576)) MB, above the 40 MB target"
-          fi
+            echo "kernel_stripped_human=$(numfmt --to=iec "$STRIPPED")"
+          } | tee target/m1-sizes.txt
 
       - name: Find the stub executable
         id: stub
         run: |
           set -uo pipefail
-          cd kernel/linux
-          ls -l arch/um/kernel/skas/stub_exe* || true
-          STUB=$(find arch/um -type f -name 'stub_exe' -perm -u+x | head -1)
+          O="${{ steps.conf.outputs.O }}"
+          STUB=$(find "$O/arch/um" -type f -name 'stub_exe' -perm -u+x | head -1)
           echo "stub_exe=${STUB:-NOT FOUND}"
-          echo "path=$PWD/$STUB" >> "$GITHUB_OUTPUT"
+          echo "path=$STUB" >> "$GITHUB_OUTPUT"
 
       - name: Pack a minimal guest (initramfs)
         run: |
@@ -218,11 +180,13 @@ jobs:
       - name: Boot the guest and look for the marker
         run: |
           set -uo pipefail
+          O="${{ steps.conf.outputs.O }}"
           STUB="${{ steps.stub.outputs.path }}"
           STUBARG=""
           [ -n "$STUB" ] && STUBARG="stub_exe=$STUB"
-          ( cd kernel/linux && timeout 240 ./linux \
-              mem=512M initrd="$PWD/../../target/initramfs.cpio.gz" \
+          INITRD="$GITHUB_WORKSPACE/dockerd-termux/target/initramfs.cpio.gz"
+          ( cd "$O" && timeout 240 ./linux \
+              mem=512M initrd="$INITRD" \
               con=null con0=null,fd:1 seccomp=on $STUBARG ) 2>&1 | tee target/boot.log
           if grep -q 'DKTX_GUEST_READY' target/boot.log; then
             echo "::notice::M1 marker found: DKTX_GUEST_READY"
@@ -241,8 +205,9 @@ jobs:
           # This step inherits defaults.run.working-directory: dockerd-termux, so
           # paths here are relative to that — prefixing 'dockerd-termux/' again
           # is what made run #6 create an empty release.
+          O="${{ steps.conf.outputs.O }}"
           mkdir -p ci-logs
-          for f in stub-probe-*.log kernel/linux/build.log target/boot.log target/m1-sizes.txt; do
+          for f in "$O/build.log" target/boot.log target/m1-sizes.txt; do
             [ -f "$f" ] && cp "$f" "ci-logs/$(basename "$f")" || true
           done
           ls -l ci-logs || true
@@ -260,9 +225,8 @@ jobs:
           if-no-files-found: ignore
           name: kernel-um-arm64-m1
           path: |
-            dockerd-termux/kernel/linux/linux.stripped
-            dockerd-termux/kernel/linux/build.log
-            dockerd-termux/stub-probe-*.log
+            dockerd-termux/build/linux.stripped
+            dockerd-termux/build/build.log
             dockerd-termux/target/initramfs.cpio.gz
             dockerd-termux/target/boot.log
           retention-days: 14

@@ -11,10 +11,13 @@ artifacts/
 *.vmlinux
 *.vmlinux.stripped
 
-# Kernel build scratch: upstream checkout, object files, config, built image
+# Kernel build scratch: upstream checkout, object files, config, built image.
+# /build/ is the out-of-tree O= directory the CI build uses (CI does not commit
+# it; the workflow uploads linux.stripped as an artifact instead).
 kernel/linux/
 kernel/out/
 kernel/build/
+/build/
 kernel/patches/*.orig
 kernel/patches/*.rej
 

@@ -126,7 +126,7 @@ jobs:
            dktx boots a real Linux kernel as an unprivileged process and runs the
            genuine containerd/dockerd/runc inside it, bridging the Docker API onto
            a Termux-side unix socket. Unrooted-first. Not a hypervisor boundary.
-          Homepage: https://github.com/jimkardy/Poikolioj
+          Homepage: https://github.com/jimkardy/dktx
           EOF
           # The .deb is for Debian-in-proot users; Termux installs via install.sh.
           dpkg-deb --build --root-owner-group "$PKG" "target/dktx_${VER}_arm64.deb"
