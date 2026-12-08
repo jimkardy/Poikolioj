@@ -49,9 +49,14 @@ jobs:
       - name: Toolchain
         run: |
           sudo apt-get update
+          # clang, not gcc: the port documents clang as its compiler, and with gcc
+          # the UML userspace build pulls in glibc's /usr/include/stdlib.h, whose
+          # __attribute__-based macros collide with include/linux/compiler_attributes.h
+          # (that is the error from run #3).
           sudo apt-get install -y --no-install-recommends \
-            build-essential bc bison flex libelf-dev libssl-dev \
+            build-essential clang lld llvm bc bison flex libelf-dev libssl-dev \
             python3 rsync cpio gzip xz-utils file
+          clang --version | head -1
 
       - name: Fetch the pinned upstream base
         run: |
@@ -102,7 +107,7 @@ jobs:
           cd kernel/linux
           # Surface the real error as an annotation: job logs need auth to read,
           # annotations do not, and a bare "exit code 2" teaches us nothing.
-          if ! make -j"$(nproc)" ARCH=um SUBARCH=arm64 > build.log 2>&1; then
+          if ! make -j"$(nproc)" LLVM=1 ARCH=um SUBARCH=arm64 > build.log 2>&1; then
             echo "::error::kernel build failed; first errors below"
             grep -m8 -E 'error:|Error [0-9]+|No rule to make' build.log | while IFS= read -r line; do
               echo "::error::$line"

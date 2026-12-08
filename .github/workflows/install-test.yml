@@ -116,7 +116,9 @@ jobs:
         run: |
           set -uo pipefail
           [ -f install-test.log ] || { echo "no log to commit"; exit 0; }
-          git remote -v; git status --short; git log --oneline -1
+          # checkout@v4 leaves a detached HEAD, so any `git pull origin main`
+          # aborts and the log never lands. Attach to a real branch first.
+          git checkout -B ci-install-log origin/main
           cp install-test.log dockerd-termux/docs/install-test.ci.log
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
