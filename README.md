@@ -8,11 +8,13 @@ That one line downloads a prebuilt binary, checks its checksum and installs `dkt
 into Termux. No compiler, no root, no `sudo`, nothing to configure, and re-running
 it upgrades in place.
 
-> **Status: early, pre-release.** The installer is finished and tested on arm64.
-> The engine that `dktx up` is supposed to boot is still being built, so `dktx up`
-> currently stops with "not implemented". Nothing has been run on a phone yet. See
-> [Limitations](#limitations) and [`docs/m1.md`](dockerd-termux/docs/m1.md) for the
-> exact state, in numbers.
+> **Status: early, pre-release.** The installer is finished and tested on arm64,
+> and the guest kernel is real: it is built from our own pinned source in CI
+> (8.9 MiB stripped) and boots to `DKTX_GUEST_READY` in `SECCOMP` mode on an arm64
+> Linux runner. What is missing is the wiring — `dktx up` does not yet launch that
+> kernel or expose the Docker socket, so it still stops with "not implemented".
+> Nothing has been run on a phone. See [Limitations](#limitations) and
+> [`docs/m1.md`](dockerd-termux/docs/m1.md) for the exact state, in numbers.
 
 ## What it is
 
@@ -74,12 +76,16 @@ because that is most Termux users.
 Honest list, at v0.1.0 pre-release:
 
 - **The engine does not run yet.** The installer, the CLI, the rootfs build and the
-  kernel build are all real and CI-checked; the guest does not boot end to end
-  today. `dktx up` says "not implemented".
+  kernel build are real and CI-checked, and the guest kernel boots to its ready
+  marker in CI — but `dktx up` does not launch it yet, so it still says "not
+  implemented".
 - **One CPU unless seccomp is available.** UML's fast path needs a seccomp filter;
   without it the guest runs single-CPU and slower per syscall.
 - **No cpusets.** UML is uniprocessor, so `docker info` reports no cpuset support.
-  Containers still start; there is nothing to pin them to.
+  Containers still start; there is nothing to pin them to. The CI boot ran with
+  one CPU (`CPUs=1`) because no `ncpus=` was passed.
+- **Not wired up yet.** The kernel boots and the rootfs builds, but nothing
+  connects them to `dktx up` or to `$PREFIX/var/run/docker.sock` yet.
 - **Slow first boot and no true suspend.** The guest boots on demand; treat it like
   a small VM, not a daemon that is always instant.
 - **Rooted mode is designed, not built** (M5).
@@ -104,9 +110,10 @@ needs. A userspace-booted kernel gives the engine a normal Linux environment, wh
 is the only way to run the real thing without root.
 
 **How big is it?**
-The installer downloads a 338 KB static binary (338,528 bytes, sha256 in
-[`bin/SHA256SUMS`](dockerd-termux/bin/SHA256SUMS)). The guest rootfs it will boot is
-224.5 MiB, measured.
+Three measured pieces: the installer downloads a 338 KB static binary (338,528
+bytes, sha256 in [`bin/SHA256SUMS`](dockerd-termux/bin/SHA256SUMS)); the guest
+kernel is 8.9 MiB stripped (9,256,960 bytes); the guest rootfs is 224.5 MiB. The
+boot initramfs used in CI is 3.9 MiB.
 
 **Which Termux?**
 F-Droid, on arm64. The installer checks both and refuses politely if either is wrong.

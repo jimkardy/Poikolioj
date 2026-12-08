@@ -192,9 +192,15 @@ jobs:
           STUBARG=""
           [ -n "$STUB" ] && STUBARG="stub_exe=$STUB"
           INITRD="$GITHUB_WORKSPACE/dockerd-termux/target/initramfs.cpio.gz"
+          # `timeout` kills a kernel that never exits, so 124 is the EXPECTED
+          # status. GitHub runs steps with an implicit `bash -e`; without the
+          # capture below that 124 aborted the step before the marker grep, which
+          # is exactly how run #11 reported a failure on a guest that had booted.
+          rc=0
           ( cd "$O" && timeout 240 ./linux \
               mem=512M initrd="$INITRD" \
-              con=null con0=null,fd:1 seccomp=on $STUBARG ) 2>&1 | tee target/boot.log
+              con=null con0=null,fd:1 seccomp=on $STUBARG ) 2>&1 | tee target/boot.log || rc=$?
+          echo "kernel exit=$rc (124 = killed by timeout, which is normal here)"
           if grep -q 'DKTX_GUEST_READY' target/boot.log; then
             echo "::notice::M1 marker found: DKTX_GUEST_READY"
           else
