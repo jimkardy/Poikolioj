@@ -138,21 +138,19 @@ jobs:
         run: |
           set -euo pipefail
           cd target
-          cp dktx-kernel dktx-kernel.asset
-          cp dktx-stub dktx-stub.asset
-          cp dktx-rootfs.cpio.gz dktx-rootfs.cpio.gz.asset
-          sha256sum dktx-kernel.asset dktx-stub.asset dktx-rootfs.cpio.gz.asset \
-            | sed 's/\.asset//' > SHA256SUMS
+          # Asset FILENAMES matter: `dktx up` looks for exactly these three, and
+          # SHA256SUMS must name them the same way. (`gh ... file#label` sets a
+          # display label, not the filename -- that mistake would have published
+          # dktx-kernel.asset and broken every download.)
+          sha256sum dktx-kernel dktx-stub dktx-rootfs.cpio.gz > SHA256SUMS
           cat SHA256SUMS
           TAG=dktx-runtime
           gh release view "$TAG" >/dev/null 2>&1 \
             || gh release create "$TAG" --title "dktx runtime (M2)" \
                  --notes "Kernel + guest rootfs built from pinned sources. Not a distribution channel; dktx fetches and verifies these." \
             || true
-          for f in dktx-kernel.asset dktx-stub.asset dktx-rootfs.cpio.gz.asset SHA256SUMS; do
-            out="${f%.asset}"
-            gh release upload "$TAG" "$f#$out" --clobber || gh release upload "$TAG" "$f" --clobber
-          done
+          gh release upload "$TAG" dktx-kernel dktx-stub dktx-rootfs.cpio.gz SHA256SUMS --clobber
+          gh release view "$TAG" --json assets --jq '.assets[].name' || true
           echo "::notice::runtime published to release $TAG"
 
   prove:

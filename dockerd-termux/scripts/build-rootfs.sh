@@ -94,7 +94,11 @@ fi
 
 mkdir -p "$(dirname "$OUT")"
 echo "==> packing initramfs"
-( cd "$ROOT" && find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -1 ) > "$OUT"
+# Pack as root: the image contains /root (mode 0700, root-owned), which a
+# non-root `find` cannot read -- that made the first attempt produce a truncated
+# cpio and exit non-zero ("find: './root': Permission denied").
+"$SUDO" sh -c 'cd "$1" && find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -1' \
+    _ "$ROOT" > "$OUT"
 
 echo "==> done: $OUT"
 stat -c '    %s bytes' "$OUT"
