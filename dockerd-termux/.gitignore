@@ -1,0 +1,31 @@
+# Build output — never committed. The cloud disk here ran low before; keep it lean.
+/target/
+**/target/
+dist/
+
+# Artifacts fetched at install time (pinned by sha256, not by git)
+artifacts/
+*.ext4
+*.img
+*.qcow2
+*.vmlinux
+*.vmlinux.stripped
+
+# Kernel build scratch: upstream checkout, object files, config, built image
+kernel/linux/
+kernel/out/
+kernel/build/
+kernel/patches/*.orig
+kernel/patches/*.rej
+
+# Runtime state (sockets, pids, logs)
+run/
+*.sock
+*.pid
+*.log
+
+# Local env / secrets: generated TLS certs live in $PREFIX, never here
+.env
+*.pem
+*.key
+*.crt

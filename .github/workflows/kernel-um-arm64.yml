@@ -1,0 +1,104 @@
+name: kernel-um-arm64
+
+# We own the kernel floor: apply the vendored arm64 UML series to a pinned base
+# and build it. Manual trigger only until the series is imported and reviewed —
+# a schedule that fails nightly is noise, not a safety net.
+#
+# Lives at the repo root because GitHub only reads .github/workflows/ there;
+# the work itself happens in dockerd-termux/.
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "Upstream base tag to apply the series onto"
+        required: true
+        default: "v6.12"
+      upload:
+        description: "Upload the built kernel as an artifact"
+        type: boolean
+        default: false
+  push:
+    paths:
+      - "dockerd-termux/kernel/patches/**"
+      - "dockerd-termux/kernel/PINNED"
+      - ".github/workflows/kernel-um-arm64.yml"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: dockerd-termux
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libelf-dev libssl-dev \
+            clang lld llvm python3 rsync cpio
+
+      - name: Require a vendored series
+        run: |
+          if ! ls kernel/patches/*.patch >/dev/null 2>&1; then
+            echo "::error::kernel/patches is empty — run scripts/vendor-kernel.sh and commit the series first"
+            exit 1
+          fi
+          cat kernel/PINNED
+
+      - name: Fetch pinned base (shallow)
+        run: |
+          BASE="${{ inputs.base_ref || 'v6.12' }}"
+          git init -q kernel/linux
+          git -C kernel/linux remote add origin https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git
+          git -C kernel/linux fetch -q --depth 1 origin "refs/tags/${BASE}:refs/tags/${BASE}"
+          git -C kernel/linux checkout -q "${BASE}"
+          echo "base=${BASE}" >> "$GITHUB_ENV"
+
+      - name: Apply the series
+        run: |
+          cd kernel/linux
+          for p in ../patches/*.patch; do
+            echo "applying $p"
+            git apply --index "$p" || { echo "::error::failed to apply $p"; exit 1; }
+          done
+
+      - name: Configure
+        run: |
+          cd kernel/linux
+          # ARCH=um SUBARCH=arm64 builds a kernel that runs as an aarch64 process.
+          make -s ARCH=um SUBARCH=arm64 defconfig
+          # The options Docker needs inside the guest, plus what the port requires.
+          ./scripts/config --file .config \
+            -e NAMESPACES -e NET_NS -e PID_NS -e IPC_NS -e UTS_NS -e USER_NS \
+            -e CGROUPS -e CGROUP_SCHED -e CGROUP_PIDS -e MEMCG -e BLK_CGROUP \
+            -e SECCOMP -e SECCOMP_FILTER \
+            -e OVERLAY_FS -e BRIDGE -e VETH -e NETFILTER -e NF_TABLES \
+            -e IP_NF_FILTER -e IP_NF_NAT -e IP_NF_TARGET_MASQUERADE
+          make -s ARCH=um SUBARCH=arm64 olddefconfig
+
+      - name: Build
+        run: |
+          cd kernel/linux
+          make -j"$(nproc)" ARCH=um SUBARCH=arm64
+          ls -l linux
+
+      - name: Report size
+        run: |
+          cd kernel/linux
+          strip -s linux -o linux.stripped || cp linux linux.stripped
+          printf 'unstripped=%s stripped=%s\n' \
+            "$(stat -c%s linux)" "$(stat -c%s linux.stripped)" | tee "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload kernel
+        if: ${{ inputs.upload }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-um-arm64-${{ env.base }}
+          path: |
+            dockerd-termux/kernel/linux/linux.stripped
+          retention-days: 7

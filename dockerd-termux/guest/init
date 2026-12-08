@@ -1,0 +1,49 @@
+#!/bin/sh
+# dktx guest /init — PID 1 inside the UML guest (STUB, M1)
+#
+# Runs as guest root. This is a REAL kernel, so everything here is a real kernel
+# operation: cgroup2, tmpfs, overlayfs, veth, netfilter.
+#
+# Rules learned the hard way (docs/design.md §2.2, feasibility §5):
+#   * mount cgroup2 BEFORE dockerd or the daemon has no controllers
+#   * never `exit` — that hangs the UML process; always `poweroff -f`
+#   * bring up `lo`, then `vec0` (the userspace transport); do not
+#     `ip addr add 127.0.0.1/8 dev lo` blindly, it is already assigned
+#   * no distribution init as PID 1; OpenRC as PID 1 hangs under this port
+#   * no interactive console reads: this script must never block on stdin
+#
+# Nothing below starts dockerd yet. M1 gets a shell and a marker; M2 starts the
+# engine.
+
+set -eu
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+readiness() {
+    # The host supervisor waits for this exact marker on the console stream.
+    # It is the ONLY readiness signal: an exit code or an open port is not one.
+    printf 'DKTX_GUEST_READY version=%s\n' "${DKTX_GUEST_VERSION:-dev}"
+}
+
+fatal() {
+    printf 'DKTX_GUEST_FAIL reason=%s\n' "$1"
+    # Tell the host we are done, then leave in the only way UML survives.
+    poweroff -f
+    # If poweroff is missing, do not spin forever.
+    exec sleep 86400
+}
+
+mount -t proc     none /proc    2>/dev/null || true
+mount -t sysfs    none /sys     2>/dev/null || true
+mount -t devtmpfs none /dev     2>/dev/null || true
+mount -t tmpfs    none /run     || fatal tmpfs-run
+mkdir -p /run/containerd /run/docker /var/run /var/lib/docker /sys/fs/cgroup
+mount -t cgroup2  none /sys/fs/cgroup || fatal cgroup2
+
+# Guest image version marker, written by scripts/build-rootfs.sh.
+DKTX_GUEST_VERSION="$(cat /etc/dktx-version 2>/dev/null || echo dev)"
+
+# --- M1 stops here: prove the kernel, print the marker, stay alive -----------
+readiness
+exec sleep 86400
