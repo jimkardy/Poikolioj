@@ -33,14 +33,18 @@ echo "===== dktx up (cold boot, measured) ====="
 START=$(date +%s%N)
 setsid dktx up > up.log 2>&1 &
 RUNNING=0
+# Ready means the supervisor bound the socket (state=running) AND it answers.
+# A live pid alone is not ready: the guest unpacks ~86 MiB and starts dockerd.
 for _ in $(seq 1 240); do
-    if dktx status --json 2>/dev/null | grep -q '"running":true'; then RUNNING=1; break; fi
+    S=$(dktx status --json 2>/dev/null)
+    if echo "$S" | grep -q '"socket_live":true'; then RUNNING=1; break; fi
     sleep 1
 done
 BOOT_MS=$(( ($(date +%s%N) - START) / 1000000 ))
-echo "cold boot to ready: ${BOOT_MS} ms"
+echo "cold boot to a live socket: ${BOOT_MS} ms"
 echo "boot_ms=$BOOT_MS"
 cat up.log
+dktx status
 
 if [ "$RUNNING" != 1 ]; then
     echo "RESULT: dktx up never reported running"
@@ -55,7 +59,11 @@ dktx status || FAIL=1
 
 echo
 echo "===== guest console (bridge and serial evidence) ====="
-grep -E 'DKTX_(BOOT|SERIAL|GUEST|PRELOAD)|ttyS|ssl' "$CONSOLE" 2>/dev/null | head -20 || true
+grep -aE 'DKTX_(BOOT|SERIAL|GUEST|PRELOAD)|Run /init|Unpacking initramfs|ttyS' "$CONSOLE" 2>/dev/null | head -20 || true
+if ! grep -qa 'DKTX_GUEST_READY' "$CONSOLE" 2>/dev/null; then
+    echo "(no DKTX_GUEST_READY in the guest console; tail below)"
+    tail -25 "$CONSOLE" 2>/dev/null || true
+fi
 
 echo
 echo "===== raw Engine API over the host socket (no docker CLI) ====="

@@ -323,12 +323,14 @@ fn cmd_up(args: &[String]) -> Result<(), u8> {
     }
     let boot_ms = started.elapsed().as_millis();
     note(&format!("guest ready in {boot_ms} ms"));
-    write_state(pid, "running");
 
-    // Publish the bridge.
+    // Publish the bridge. `running` is written only AFTER the listener exists,
+    // otherwise `status` calls a booting guest ready -- which is exactly what
+    // made the first M2 proof race (3 s after launch, still unpacking 86 MiB).
     let listener = UnixListener::bind(&sock)
         .map_err(|e| fail(&format!("cannot bind {}: {e}", sock.display())))?;
     let _ = fs::set_permissions(&sock, fs::Permissions::from_mode(0o600));
+    write_state(pid, "running");
     note(&format!("docker API socket: {}", sock.display()));
 
     let serial = Arc::new(Mutex::new(host_end));
@@ -593,15 +595,20 @@ fn cmd_status(args: &[String]) -> Result<(), u8> {
     }
 
     let pid = read_pid();
-    let running = pid.map(pid_alive).unwrap_or(false);
+    let state = read_state();
+    // A live pid is not a ready engine. The guest spends several seconds
+    // unpacking and starting dockerd, so readiness is: the supervisor wrote
+    // `running` (after binding the socket) AND the pid is still there.
+    let running = pid.map(pid_alive).unwrap_or(false) && state == "running";
     let sock = socket_path();
     let socket_live = running && UnixStream::connect(&sock).is_ok();
     let version = if socket_live { api_version(&sock).ok() } else { None };
 
     if json {
         println!(
-            "{{\"running\":{},\"pid\":{},\"socket\":\"{}\",\"socket_live\":{},\"docker_version\":{}}}",
+            "{{\"running\":{},\"state\":\"{}\",\"pid\":{},\"socket\":\"{}\",\"socket_live\":{},\"docker_version\":{}}}",
             running,
+            if state.is_empty() { "stopped" } else { state.as_str() },
             pid.map(|p| p.to_string()).unwrap_or_else(|| "null".into()),
             sock.display(),
             socket_live,
@@ -610,8 +617,8 @@ fn cmd_status(args: &[String]) -> Result<(), u8> {
                 .map(|v| format!("\"{v}\""))
                 .unwrap_or_else(|| "null".into()),
         );
-    } else if running {
-        println!("running (pid {})", pid.unwrap_or(0));
+    } else if let Some(p) = pid.filter(|p| pid_alive(*p)) {
+        println!("{state} (pid {p})");
         println!("  socket   {}", sock.display());
         if socket_live {
             println!("  docker   {}", version.unwrap_or_else(|| "reachable".into()));
@@ -841,6 +848,11 @@ fn state_file() -> PathBuf {
 
 fn read_pid() -> Option<u32> {
     fs::read_to_string(pid_file()).ok()?.trim().parse().ok()
+}
+
+fn read_state() -> String {
+    let raw = fs::read_to_string(state_file()).unwrap_or_default();
+    extract_json_str(&raw, "state").unwrap_or_default()
 }
 
 fn write_state(pid: u32, state: &str) {
