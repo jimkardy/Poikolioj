@@ -115,6 +115,12 @@ Measured so far: guest rootfs **224 MiB** uncompressed (235,363,419 bytes),
 ~114 MB of downloads, `dktx` binary **338 KB**. Kernel size is pending the first
 CI build — the doc says so rather than guessing.
 
+The installer has been run twice end-to-end against the live URL, plus a guard
+refusal and a tampered-payload refusal; the transcript is in
+[`docs/install-test.log`](docs/install-test.log). That run was on x86_64 Linux,
+so it proves the installer's logic, **not** that dktx works on Android. The
+arm64 run happens in `.github/workflows/install-test.yml`.
+
 ## What is real, and what is not
 
 Read [`docs/compat-matrix.md`](docs/compat-matrix.md) before relying on anything.

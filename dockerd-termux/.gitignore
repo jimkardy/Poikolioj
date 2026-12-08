@@ -23,6 +23,8 @@ run/
 *.sock
 *.pid
 *.log
+# ...except the committed installer test transcript, which is documentation.
+!docs/install-test.log
 
 # Local env / secrets: generated TLS certs live in $PREFIX, never here
 .env

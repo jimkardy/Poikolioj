@@ -1,0 +1,97 @@
+# install.sh test log
+# date:      2026-12-08T19:06:52Z
+# host:      Linux 4.19.0-gvisor x86_64   <-- x86_64 Linux, NOT Android, NOT arm64
+# scope:     install-time logic only. The aarch64 binary cannot execute on
+#            this host (exec format error), so version detection prints
+#            'unknown' here. On arm64 (CI) it prints the real version.
+# notAndroid: this log proves nothing about Termux itself.
+
+===== Test 0: fetch the one-liner from the live URL (what the user pastes) =====
+downloaded 5323 bytes, sha256 0084f76c33ffb106ecd753369491e9309b834cb912f6b9d974cf9be87a27fcdb
+
+===== Test 1: guard — refuse to run outside Termux =====
+[1;31mdktx:[0m this is not Termux. Install Termux from F-Droid (not the Play Store build), then re-run.
+exit=1
+
+===== Test 2: fresh install (DKTX_ALLOW_NON_TERMUX=1 to bypass the Termux check) =====
+[1;34m==>[0m fetching manifests from jimkardy/Poikolioj@main
+[1;34m==>[0m fetching dktx binary
+[1;32m  ok[0m dktx-aarch64 sha256 c6896c266ff864e9…
+[1;32m  ok[0m installed /tmp/p1/bin/dktx (unknown)
+[1;34m==>[0m no guest artifacts in this build yet (kernel/rootfs land in M1) — `dktx up` will fetch them
+
+ dktx unknown installed.
+
+   binary   /tmp/p1/bin/dktx
+   prefix   /tmp/p1
+
+ Next:
+   dktx doctor                     # what this phone can actually do
+   dktx up                         # boot the engine (needs the M1 kernel+rootfs)
+   export DOCKER_HOST=unix:///tmp/p1/var/run/docker.sock
+   docker run --rm hello-world
+
+ Read this first: every Docker feature that is not real on Android is listed in
+ docs/compat-matrix.md. UML is not a hypervisor — do not run untrusted images
+ expecting VM-grade isolation.
+exit=0
+installed binary: -rwxr-xr-x 338528 /tmp/p1/bin/dktx
+sha256:           c6896c266ff864e99a8cae162a89e9d30eca16edb72df2ea0410daf22ce06dd4
+committed:        c6896c266ff864e99a8cae162a89e9d30eca16edb72df2ea0410daf22ce06dd4
+
+===== Test 3: re-run — must be a no-op, must not duplicate =====
+[1;34m==>[0m fetching manifests from jimkardy/Poikolioj@main
+[1;34m==>[0m fetching dktx binary
+[1;32m  ok[0m dktx-aarch64 sha256 c6896c266ff864e9…
+[1;32m  ok[0m dktx unknown already installed — nothing to do
+[1;34m==>[0m no guest artifacts in this build yet (kernel/rootfs land in M1) — `dktx up` will fetch them
+
+ dktx unknown installed.
+
+   binary   /tmp/p1/bin/dktx
+   prefix   /tmp/p1
+
+ Next:
+   dktx doctor                     # what this phone can actually do
+   dktx up                         # boot the engine (needs the M1 kernel+rootfs)
+   export DOCKER_HOST=unix:///tmp/p1/var/run/docker.sock
+   docker run --rm hello-world
+
+ Read this first: every Docker feature that is not real on Android is listed in
+ docs/compat-matrix.md. UML is not a hypervisor — do not run untrusted images
+ expecting VM-grade isolation.
+exit=0
+files in bin/: dktx
+
+===== Test 4: upgrade path — damaged install is replaced =====
+damaged sha256: 4f3118f8a4efcba2295b843f8f9644855d4ae7a41d6dc8995ee4694980cc1ffd
+[1;34m==>[0m fetching manifests from jimkardy/Poikolioj@main
+[1;34m==>[0m fetching dktx binary
+[1;32m  ok[0m dktx-aarch64 sha256 c6896c266ff864e9…
+[1;34m==>[0m upgrading dktx unknown -> unknown
+[1;32m  ok[0m installed /tmp/p1/bin/dktx (unknown)
+[1;34m==>[0m no guest artifacts in this build yet (kernel/rootfs land in M1) — `dktx up` will fetch them
+
+ dktx unknown installed.
+
+   binary   /tmp/p1/bin/dktx
+   prefix   /tmp/p1
+
+ Next:
+   dktx doctor                     # what this phone can actually do
+   dktx up                         # boot the engine (needs the M1 kernel+rootfs)
+   export DOCKER_HOST=unix:///tmp/p1/var/run/docker.sock
+   docker run --rm hello-world
+
+ Read this first: every Docker feature that is not real on Android is listed in
+ docs/compat-matrix.md. UML is not a hypervisor — do not run untrusted images
+ expecting VM-grade isolation.
+exit=0
+repaired sha256: c6896c266ff864e99a8cae162a89e9d30eca16edb72df2ea0410daf22ce06dd4
+
+===== Test 5: tampered payload is refused =====
+[1;34m==>[0m fetching manifests from jimkardy/Poikolioj@main
+[1;34m==>[0m fetching dktx binary
+[1;31mdktx:[0m checksum mismatch for dktx-aarch64 (expected c6896c266ff8…, got 02da235f6513…). Refusing to install.
+exit=1 (expect 1)
+p2/bin contents: 
