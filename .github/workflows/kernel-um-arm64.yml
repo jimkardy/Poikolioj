@@ -125,7 +125,11 @@ jobs:
               echo "PROBE_OK $label"
             else
               local why
-              why=$(grep -aE 'error|undefined|cannot|incompatible|not found' "$log" | head -1 | cut -c1-220)
+              # '|| true': the runner's shell is 'bash -e', so a grep that finds
+              # nothing would abort the whole step silently — which is exactly
+              # what happened on run #6 (no annotations, no logs).
+              why=$(grep -aE 'error|undefined|cannot|incompatible|not found' "$log" | head -1 | cut -c1-220 || true)
+              why=${why:-$(tail -1 "$log" | cut -c1-220)}
               echo "PROBE_FAIL $label :: ${why:-no diagnostic}"
               echo "::error::probe $label failed: ${why:-no diagnostic captured}"
               tail -6 "$log"
@@ -225,8 +229,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -uo pipefail
+          # This step inherits defaults.run.working-directory: dockerd-termux, so
+          # paths here are relative to that — prefixing 'dockerd-termux/' again
+          # is what made run #6 create an empty release.
           mkdir -p ci-logs
-          for f in dockerd-termux/stub-probe-*.log kernel/linux/build.log target/boot.log target/m1-sizes.txt; do
+          for f in stub-probe-*.log kernel/linux/build.log target/boot.log target/m1-sizes.txt; do
             [ -f "$f" ] && cp "$f" "ci-logs/$(basename "$f")" || true
           done
           ls -l ci-logs || true
