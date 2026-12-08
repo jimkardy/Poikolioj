@@ -32,12 +32,16 @@ echo
 echo "===== dktx up (cold boot, measured) ====="
 START=$(date +%s%N)
 setsid dktx up > up.log 2>&1 &
+UP_PID=$!
 RUNNING=0
 # Ready means the supervisor bound the socket (state=running) AND it answers.
 # A live pid alone is not ready: the guest unpacks ~86 MiB and starts dockerd.
 for _ in $(seq 1 240); do
     S=$(dktx status --json 2>/dev/null)
     if echo "$S" | grep -q '"socket_live":true'; then RUNNING=1; break; fi
+    # Stop waiting as soon as the supervisor has given up: a dead `dktx up`
+    # will never bind the socket, and 240 s of silence hides its reason.
+    kill -0 "$UP_PID" 2>/dev/null || break
     sleep 1
 done
 BOOT_MS=$(( ($(date +%s%N) - START) / 1000000 ))
