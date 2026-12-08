@@ -109,9 +109,14 @@ jobs:
 
       - name: Commit the log into the repo
         if: always()
+        # Convenience only: the three install runs above are the actual test.
+        # Never fail the job because a bot cannot push (branch protection,
+        # fork PRs, read-only tokens) — say why instead.
+        continue-on-error: true
         run: |
-          set -euo pipefail
+          set -uo pipefail
           [ -f install-test.log ] || { echo "no log to commit"; exit 0; }
+          git remote -v; git status --short; git log --oneline -1
           cp install-test.log dockerd-termux/docs/install-test.ci.log
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -120,6 +125,11 @@ jobs:
             echo "log unchanged"
           else
             git commit -m "Update arm64 installer test log"
-            git pull --rebase --autostash origin main || true
-            git push origin HEAD:main || echo "::warning::could not push the log (branch protection?)"
+            if ! git pull --rebase --autostash origin main; then
+              echo "::warning::could not rebase onto origin/main; leaving the log as an artifact only"
+              exit 0
+            fi
+            if ! git push origin HEAD:main; then
+              echo "::warning::could not push the log (branch protection or a read-only token); it is still in the 'install-test-log' artifact"
+            fi
           fi
