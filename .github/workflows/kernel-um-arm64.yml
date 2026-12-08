@@ -35,12 +35,16 @@ jobs:
         id: pin
         run: |
           set -euo pipefail
-          . kernel/PINNED
-          echo "base_tag=$pinned_base_tag" >> "$GITHUB_OUTPUT"
-          echo "base_url=$pinned_base_url" >> "$GITHUB_OUTPUT"
-          echo "base_sha=$pinned_base"     >> "$GITHUB_OUTPUT"
-          echo "series_sha=$pinned_sha"    >> "$GITHUB_OUTPUT"
+          # Parse, do not source: PINNED is data, and a value with a space in it
+          # is a shell syntax error (that is exactly how run #1 died, exit 127).
+          pin() { grep -E "^$1=" kernel/PINNED | head -1 | cut -d= -f2- | tr -d '"'; }
+          echo "base_tag=$(pin pinned_base_tag)"   >> "$GITHUB_OUTPUT"
+          echo "base_url=$(pin pinned_base_url)"   >> "$GITHUB_OUTPUT"
+          echo "base_sha=$(pin pinned_base)"       >> "$GITHUB_OUTPUT"
+          echo "series_sha=$(pin pinned_sha)"      >> "$GITHUB_OUTPUT"
           echo "patches=$(ls -1 kernel/patches/*.patch | wc -l)" >> "$GITHUB_OUTPUT"
+          echo "base=$(pin pinned_base_tag) @ $(pin pinned_base)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "patches=$(ls -1 kernel/patches/*.patch | wc -l)" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Toolchain
         run: |
@@ -177,6 +181,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
+          if-no-files-found: ignore
           name: kernel-um-arm64-m1
           path: |
             dockerd-termux/kernel/linux/linux.stripped

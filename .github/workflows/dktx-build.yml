@@ -41,13 +41,22 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-          rustc -V
+          # The musl target is NOT installed by default; without it cargo exits
+          # 101 with "can't find crate for std". Run #1 failed exactly here.
+          rustup target add aarch64-unknown-linux-musl
+          rustc -V && rustup target list --installed
 
       - name: Build (aarch64, static musl)
         working-directory: dockerd-termux
         run: |
-          # Native build on arm64: musl static so it depends on nothing on the phone.
-          cargo build --release --target aarch64-unknown-linux-musl
+          # Native build on arm64: musl static so it depends on nothing on the
+          # phone (no glibc, no bionic dependency beyond raw syscalls).
+          if ! cargo build --release --target aarch64-unknown-linux-musl; then
+            echo "default linker failed; retrying with rust-lld"
+            RUSTLLD="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | awk '/^host:/{print $2}')/bin/rust-lld"
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$RUSTLLD" \
+              cargo build --release --target aarch64-unknown-linux-musl
+          fi
           install -Dm0755 target/aarch64-unknown-linux-musl/release/dktx bin/dktx-aarch64
           file bin/dktx-aarch64
           ls -l bin/dktx-aarch64

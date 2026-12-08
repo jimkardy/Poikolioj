@@ -23,7 +23,10 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  # Write, so the arm64 transcript can be committed into the repo as
+  # docs/install-test.ci.log — that is the log the user asked for, produced by
+  # a real aarch64 machine rather than a laptop.
+  contents: write
 
 jobs:
   install-twice:
@@ -103,3 +106,20 @@ jobs:
           name: install-test-log
           path: install-test.log
           retention-days: 90
+
+      - name: Commit the log into the repo
+        if: always()
+        run: |
+          set -euo pipefail
+          [ -f install-test.log ] || { echo "no log to commit"; exit 0; }
+          cp install-test.log dockerd-termux/docs/install-test.ci.log
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add dockerd-termux/docs/install-test.ci.log
+          if git diff --cached --quiet; then
+            echo "log unchanged"
+          else
+            git commit -m "Update arm64 installer test log"
+            git pull --rebase --autostash origin main || true
+            git push origin HEAD:main || echo "::warning::could not push the log (branch protection?)"
+          fi
