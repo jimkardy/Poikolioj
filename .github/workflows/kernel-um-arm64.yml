@@ -114,25 +114,26 @@ jobs:
           WINNER=""; WINNER_ARGS=""
           OUT="$GITHUB_WORKSPACE/dockerd-termux"
 
+          # NOTE: 'arch/um/kernel/skas/stub_exe.dbg' is NOT a top-level make
+          # target (run #7 proved it: "No rule to make target", all five
+          # variants, unchanged error). The directory target 'arch/um/' does
+          # descend and does run cmd_stub_exe, which is what we need to exercise.
           p() {
             local label="$1"; shift
             [ -n "$WINNER" ] && return 0
             rm -f arch/um/kernel/skas/stub_exe.dbg arch/um/kernel/skas/stub_exe
             local log="$OUT/stub-probe-$label.log"
             { echo "### variant: $label"; echo "### make args: $*"; } > "$log"
-            if make -s ARCH=um SUBARCH=arm64 "$@" arch/um/kernel/skas/stub_exe.dbg >> "$log" 2>&1; then
+            make -s ARCH=um SUBARCH=arm64 "$@" arch/um/ >> "$log" 2>&1 || true
+            if [ -s arch/um/kernel/skas/stub_exe ]; then
               WINNER="$label"; WINNER_ARGS="$*"
-              echo "PROBE_OK $label"
+              echo "PROBE_OK $label"; echo "::notice::stub links with $label"
             else
               local why
-              # '|| true': the runner's shell is 'bash -e', so a grep that finds
-              # nothing would abort the whole step silently — which is exactly
-              # what happened on run #6 (no annotations, no logs).
-              why=$(grep -aE 'error|undefined|cannot|incompatible|not found' "$log" | head -1 | cut -c1-220 || true)
+              why=$(grep -aE 'error|undefined|cannot|incompatible|No rule|not found' "$log" | head -1 | cut -c1-220 || true)
               why=${why:-$(tail -1 "$log" | cut -c1-220)}
               echo "PROBE_FAIL $label :: ${why:-no diagnostic}"
               echo "::error::probe $label failed: ${why:-no diagnostic captured}"
-              tail -6 "$log"
             fi
           }
 
