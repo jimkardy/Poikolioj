@@ -1,0 +1,71 @@
+# install.sh test — arm64 Ubuntu runner, NOT Android
+# date: 2026-12-08T20:46:28Z
+# runner arch: aarch64; kernel: 7.0.0-1020-azure
+# install.sh sha256: c98843f240dcb5b55cb88a6c574a581c0eba072cf3a9bee9236fb4feebb91368
+
+===== install-run1.log =====
+[1;34m==>[0m fetching manifests from jimkardy/dktx@main
+[1;34m==>[0m fetching dktx binary
+[1;32m  ok[0m dktx-aarch64 sha256 c6896c266ff864e9…
+[1;32m  ok[0m installed /tmp/tmp.zuB0hzoniC/bin/dktx (0.1.0)
+[1;34m==>[0m no guest artifacts in this build yet (kernel/rootfs land in M1) — `dktx up` will fetch them
+
+ dktx 0.1.0 installed.
+
+   binary   /tmp/tmp.zuB0hzoniC/bin/dktx
+   prefix   /tmp/tmp.zuB0hzoniC
+
+ Next:
+   dktx doctor                     # what this phone can actually do
+   dktx up                         # boot the engine (needs the M1 kernel+rootfs)
+   export DOCKER_HOST=unix:///tmp/tmp.zuB0hzoniC/var/run/docker.sock
+   docker run --rm hello-world
+
+ Read this first: every Docker feature that is not real on Android is listed in
+ docs/compat-matrix.md. UML is not a hypervisor — do not run untrusted images
+ expecting VM-grade isolation.
+
+===== install-run2.log =====
+[1;34m==>[0m fetching manifests from jimkardy/dktx@main
+[1;34m==>[0m fetching dktx binary
+[1;32m  ok[0m dktx-aarch64 sha256 c6896c266ff864e9…
+[1;32m  ok[0m dktx 0.1.0 already installed — nothing to do
+[1;34m==>[0m no guest artifacts in this build yet (kernel/rootfs land in M1) — `dktx up` will fetch them
+
+ dktx 0.1.0 installed.
+
+   binary   /tmp/tmp.zuB0hzoniC/bin/dktx
+   prefix   /tmp/tmp.zuB0hzoniC
+
+ Next:
+   dktx doctor                     # what this phone can actually do
+   dktx up                         # boot the engine (needs the M1 kernel+rootfs)
+   export DOCKER_HOST=unix:///tmp/tmp.zuB0hzoniC/var/run/docker.sock
+   docker run --rm hello-world
+
+ Read this first: every Docker feature that is not real on Android is listed in
+ docs/compat-matrix.md. UML is not a hypervisor — do not run untrusted images
+ expecting VM-grade isolation.
+
+===== install-run3.log =====
+[1;34m==>[0m fetching manifests from jimkardy/dktx@main
+[1;34m==>[0m fetching dktx binary
+[1;32m  ok[0m dktx-aarch64 sha256 c6896c266ff864e9…
+[1;34m==>[0m upgrading dktx 0.1.0 -> 0.1.0
+[1;32m  ok[0m installed /tmp/tmp.zuB0hzoniC/bin/dktx (0.1.0)
+[1;34m==>[0m no guest artifacts in this build yet (kernel/rootfs land in M1) — `dktx up` will fetch them
+
+ dktx 0.1.0 installed.
+
+   binary   /tmp/tmp.zuB0hzoniC/bin/dktx
+   prefix   /tmp/tmp.zuB0hzoniC
+
+ Next:
+   dktx doctor                     # what this phone can actually do
+   dktx up                         # boot the engine (needs the M1 kernel+rootfs)
+   export DOCKER_HOST=unix:///tmp/tmp.zuB0hzoniC/var/run/docker.sock
+   docker run --rm hello-world
+
+ Read this first: every Docker feature that is not real on Android is listed in
+ docs/compat-matrix.md. UML is not a hypervisor — do not run untrusted images
+ expecting VM-grade isolation.
