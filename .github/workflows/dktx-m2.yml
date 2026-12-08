@@ -36,6 +36,11 @@ jobs:
   build-runtime:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
+    # A build failure must not hide the proof. The runtime release is already
+    # published and stays valid, so `prove` runs against it and reports the
+    # actual product result (or the actual failure), instead of a red X that says
+    # nothing about dktx.
+    continue-on-error: true
     defaults:
       run:
         working-directory: dockerd-termux
@@ -159,6 +164,14 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check the runtime assets exist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          gh release view dktx-runtime --json assets --jq '.assets[].name' \
+            || { echo "::error::no dktx-runtime release; the build job must publish one"; exit 1; }
 
       - name: Install dktx the way a user does (committed binary, sha256-checked)
         run: |
