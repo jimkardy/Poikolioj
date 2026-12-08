@@ -84,16 +84,16 @@ jobs:
         run: |
           set -euo pipefail
           cd kernel/linux
-          make -s ARCH=um SUBARCH=arm64 defconfig
-          ./scripts/config --file .config \
-            -e NAMESPACES -e NET_NS -e PID_NS -e IPC_NS -e UTS_NS -e USER_NS \
-            -e CGROUPS -e CGROUP_SCHED -e CGROUP_PIDS -e CGROUP_CPUSET -e MEMCG -e BLK_CGROUP \
-            -e SECCOMP -e SECCOMP_FILTER -e OVERLAY_FS \
-            -e BRIDGE -e VETH -e NETFILTER -e NF_TABLES -e NETFILTER_ADVANCED \
-            -e IP_NF_FILTER -e IP_NF_NAT -e IP_NF_TARGET_MASQUERADE \
-            -e IP6_NF_FILTER -e IP6_NF_NAT -e IP6_NF_TARGET_MASQUERADE \
-            -e DEVTMPFS -e DEVTMPFS_MOUNT -e TMPFS -e BLK_DEV_INITRD
-          make -s ARCH=um SUBARCH=arm64 olddefconfig
+          # Use the port's OWN documented recipe and its vetted Docker config
+          # fragment, rather than a hand-rolled symbol list: the fragment is a
+          # line-by-line response to moby's check-config.sh and documents why
+          # each group exists. It arrives with the patches, so it is ours to fix.
+          make -s ARCH=um SUBARCH=arm64 LLVM=1 defconfig
+          ./scripts/kconfig/merge_config.sh -m -O . .config \
+            tools/um-arm64/config/docker.config
+          make -s ARCH=um SUBARCH=arm64 LLVM=1 olddefconfig
+          echo "--- docker-relevant symbols ---"
+          grep -E '^CONFIG_(NAMESPACES|NET_NS|PID_NS|USER_NS|CGROUPS|MEMCG|CGROUP_PIDS|SECCOMP|OVERLAY_FS|VETH|BRIDGE|NF_NAT|NETFILTER_XTABLES)=' .config | sort
 
       # ---------------------------------------------------------------------
       # The stub is the only thing that failed to link. From the port's Makefile:
@@ -128,6 +128,7 @@ jobs:
             if [ -s arch/um/kernel/skas/stub_exe ]; then
               WINNER="$label"; WINNER_ARGS="$*"
               echo "PROBE_OK $label"; echo "::notice::stub links with $label"
+              file arch/um/kernel/skas/stub_exe | cut -c1-160
             else
               local why
               why=$(grep -aE 'error|undefined|cannot|incompatible|No rule|not found' "$log" | head -1 | cut -c1-220 || true)
@@ -146,6 +147,13 @@ jobs:
           echo "winner=${WINNER:-none}"
           echo "winner=$WINNER" >> "$GITHUB_OUTPUT"
           echo "args=$WINNER_ARGS" >> "$GITHUB_OUTPUT"
+
+          # The probe built arch/um/ with variant flags and left .cmd files
+          # behind. Starting the full build from that mixed state produced
+          # "No rule to make target 'built-in.a'" (run #8). Clean first; the
+          # config is kept (that is `clean`, not `mrproper`).
+          make -s ARCH=um SUBARCH=arm64 "$@" clean >/dev/null 2>&1 || true
+          make -s ARCH=um SUBARCH=arm64 clean >/dev/null 2>&1 || true
           if [ -z "$WINNER" ]; then
             echo "::error::no stub-link variant worked; per-variant logs are on the ci-m1-logs release"
             exit 1
