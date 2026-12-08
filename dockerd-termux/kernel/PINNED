@@ -1,0 +1,32 @@
+# Provenance of the vendored arm64 UML series.
+# Machine-readable: key=value. Written by scripts/vendor-kernel.sh, then edited
+# by hand to record the review decision.
+
+pinned_remote=https://github.com/zalexdev/linux-um-arm64.git
+pinned_ref=um-arm64
+pinned_sha=32e5e10b81d8882bdaf77b71e4106a941840c750
+pinned_base=1590cf0329716306e948a8fc29f1d3ee87d3989f
+pinned_base_desc=Linux 7.2-rc4
+pinned_base_tag=v7.2-rc4
+pinned_base_url=https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git
+patch_count=56
+imported_at=2026-12-08
+
+# Verified at import time: torvalds/linux refs/tags/v7.2-rc4^{} resolves to
+# pinned_base, so the series applies to a real, tagged upstream tree and CI does
+# not need the fork to build our kernel. That is the whole point of vendoring.
+
+# The branch carried 59 commits when imported. Three were deliberately left out:
+# they import and build aircrack-ng's out-of-tree RTL8188EUS wifi driver, which
+# is 12 MB of the 13.4 MB series and has nothing to do with containers. The port
+# itself (ARCH=um SUBARCH=arm64, syscall interception, cgroups, networking) is
+# unaffected. They are identifiable in the fork's log at pinned_sha as:
+#
+#   wifi: rtl8188eus: import aircrack-ng's RTL8188EUS driver
+#   wifi: rtl8188eus: build it in the tree, against 7.2
+#   wifi: rtl8xxxu: leave the RTL8188EU to rtl8188eus
+#
+# Re-import the complete series with `scripts/vendor-kernel.sh` (no exclusions)
+# if a device ever needs that driver.
+excluded_count=3
+excluded_bytes=12152000

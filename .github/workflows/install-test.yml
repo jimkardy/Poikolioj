@@ -1,0 +1,105 @@
+name: install-test
+
+# Proves the one-liner works, twice, on a real aarch64 Linux machine:
+#   1. fresh install
+#   2. re-run  -> must be a no-op ("already installed", same sha256)
+#   3. upgrade -> installed binary replaced, new sha256
+#
+# WHAT THIS PROVES: install.sh's guards, download, sha256 verification, atomic
+# install, idempotency and upgrade path, and that the binary executes on arm64.
+#
+# WHAT IT DOES NOT PROVE: anything about Android. This is an Ubuntu arm64 runner
+# with a fake TERMUX_VERSION, not a phone. SELinux, app sandboxing, the Termux
+# filesystem layout and the Android kernel are not exercised here. A real Termux
+# run is still required. Do not read this as an Android test.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "dockerd-termux/install.sh"
+      - "dockerd-termux/bin/**"
+      - ".github/workflows/install-test.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install-twice:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show what is being tested
+        run: |
+          echo "arch=$(uname -m)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "install.sh sha256: $(sha256sum dockerd-termux/install.sh)" | tee -a "$GITHUB_STEP_SUMMARY"
+          cat dockerd-termux/bin/SHA256SUMS | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Run 1 — fresh install
+        run: |
+          set -uo pipefail
+          PREFIX_TMP="$(mktemp -d)"
+          echo "PREFIX_TMP=$PREFIX_TMP" >> "$GITHUB_ENV"
+          echo "### Run 1: fresh install" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          # TERMUX_VERSION fakes the Termux guard; arch is genuinely aarch64 here.
+          TERMUX_VERSION=ci DKTX_PREFIX="$PREFIX_TMP" \
+            bash dockerd-termux/install.sh 2>&1 | tee install-run1.log | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -q 'installed' install-run1.log || { echo "::error::run 1 did not install"; exit 1; }
+          "$PREFIX_TMP/bin/dktx" --version
+
+      - name: Run 2 — re-run must be a no-op
+        run: |
+          set -uo pipefail
+          BEFORE=$(sha256sum "$PREFIX_TMP/bin/dktx" | awk '{print $1}')
+          echo "### Run 2: re-run (idempotency)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          TERMUX_VERSION=ci DKTX_PREFIX="$PREFIX_TMP" \
+            bash dockerd-termux/install.sh 2>&1 | tee install-run2.log | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -q 'already installed' install-run2.log || { echo "::error::run 2 was not a no-op"; exit 1; }
+          AFTER=$(sha256sum "$PREFIX_TMP/bin/dktx" | awk '{print $1}')
+          [ "$BEFORE" = "$AFTER" ] || { echo "::error::re-run changed the installed binary"; exit 1; }
+          ls -1 "$PREFIX_TMP/bin" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$(ls -1 "$PREFIX_TMP/bin" | wc -l)" = "1" ] || { echo "::error::duplicate files in bin/"; exit 1; }
+
+      - name: Run 3 — upgrade path replaces a damaged binary
+        run: |
+          set -uo pipefail
+          # Damage the installed copy so its sha256 differs from the published one.
+          printf 'x' >> "$PREFIX_TMP/bin/dktx"
+          echo "### Run 3: upgrade" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          TERMUX_VERSION=ci DKTX_PREFIX="$PREFIX_TMP" \
+            bash dockerd-termux/install.sh 2>&1 | tee install-run3.log | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -q 'upgrading' install-run3.log || { echo "::error::run 3 did not upgrade"; exit 1; }
+          "$PREFIX_TMP/bin/dktx" --version
+          # And the repaired binary must match the published checksum again.
+          ( cd dockerd-termux/bin && sha256sum -c <(grep dktx-aarch64 SHA256SUMS) ) \
+            || { echo "::error::reinstalled binary does not match published checksum"; exit 1; }
+
+      - name: Combine log
+        if: always()
+        run: |
+          {
+            echo "# install.sh test — arm64 Ubuntu runner, NOT Android"
+            echo "# date: $(date -u +%FT%TZ)"
+            echo "# runner arch: $(uname -m); kernel: $(uname -r)"
+            echo "# install.sh sha256: $(sha256sum dockerd-termux/install.sh | awk '{print $1}')"
+            for f in install-run1.log install-run2.log install-run3.log; do
+              [ -f "$f" ] && { echo; echo "===== $f ====="; cat "$f"; }
+            done
+          } > install-test.log
+          wc -l install-test.log
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: install-test-log
+          path: install-test.log
+          retention-days: 90

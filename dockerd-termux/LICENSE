@@ -1,0 +1,34 @@
+dktx — licensing
+================
+
+This directory contains two kinds of work under two different licences. Read
+this before redistributing anything from here.
+
+1. dktx itself — MIT
+----------------------
+All original source in this directory (src/, docs/, scripts/, guest/,
+install.sh, README.md) is licensed under the MIT licence reproduced at the
+repository root, in /LICENSE. Copyright (c) 2026 jimkardy.
+
+2. Vendored Linux kernel patches — GPL-2.0
+-------------------------------------------
+kernel/patches/*.patch are Linux kernel changes authored by Oleksii Zakharov
+(zalexdev), taken from https://github.com/zalexdev/linux-um-arm64 (branch
+um-arm64) and vendored here so the project can rebuild and fix its own kernel.
+They are licensed GPL-2.0, like the Linux kernel they patch, and they keep
+their original Signed-off-by lines.
+
+They are combined with the Linux kernel (GPL-2.0) at build time. The resulting
+kernel binary is therefore GPL-2.0. If you distribute that binary you must also
+make the corresponding source available: that means the pinned upstream base
+commit (see kernel/PINNED) plus the patches in kernel/patches/.
+
+dktx never links against the kernel or against these patches. It is a separate
+program that boots a kernel, which is why dktx can be MIT while the kernel it
+boots is GPL-2.0.
+
+3. Runtime components fetched at install time
+---------------------------------------------
+containerd (Apache-2.0), Docker Engine (Apache-2.0), runc (Apache-2.0) and
+Alpine Linux (various free licences) are downloaded by scripts/build-rootfs.sh
+and are not vendored in this repository. Their own licence terms apply.

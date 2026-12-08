@@ -1,0 +1,142 @@
+name: dktx-build
+
+# Builds the binary users actually install. Runs natively on an arm64 runner, so
+# there is no cross-linking step that could produce something that does not run
+# on a phone. Publishes a release and, when asked, commits the binary back into
+# dockerd-termux/bin/ so the curl|bash one-liner works without a release lookup.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "dockerd-termux/src/**"
+      - "dockerd-termux/Cargo.toml"
+      - "dockerd-termux/bin/**"
+      - ".github/workflows/dktx-build.yml"
+  workflow_dispatch:
+    inputs:
+      commit_binary:
+        description: "Commit the built binary back into dockerd-termux/bin/"
+        type: boolean
+        default: false
+      publish_release:
+        description: "Publish a GitHub release with the binary and .deb"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Needed only for the optional commit-back step; harmless otherwise.
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc -V
+
+      - name: Build (aarch64, static musl)
+        working-directory: dockerd-termux
+        run: |
+          # Native build on arm64: musl static so it depends on nothing on the phone.
+          cargo build --release --target aarch64-unknown-linux-musl
+          install -Dm0755 target/aarch64-unknown-linux-musl/release/dktx bin/dktx-aarch64
+          file bin/dktx-aarch64
+          ls -l bin/dktx-aarch64
+
+      - name: Verify it actually executes
+        working-directory: dockerd-termux
+        run: |
+          ./bin/dktx-aarch64 --version
+          ./bin/dktx-aarch64 --help >/dev/null
+          # A stub must fail cleanly, not panic.
+          if ./bin/dktx-aarch64 up; then
+            echo "::error::stub 'up' returned success; it must report unimplemented"
+            exit 1
+          fi
+
+      - name: Build .deb
+        working-directory: dockerd-termux
+        run: |
+          set -euo pipefail
+          VER=$(./bin/dktx-aarch64 --version | awk '{print $2}')
+          PKG=target/deb
+          rm -rf "$PKG"; mkdir -p "$PKG/DEBIAN" "$PKG/usr/bin" "$PKG/usr/share/doc/dktx"
+          install -m0755 bin/dktx-aarch64 "$PKG/usr/bin/dktx"
+          cp README.md "$PKG/usr/share/doc/dktx/README.md"
+          cat > "$PKG/DEBIAN/control" <<EOF
+          Package: dktx
+          Version: $VER
+          Architecture: arm64
+          Maintainer: jimkardy <noreply@github.com>
+          Section: admin
+          Priority: optional
+          Description: A real Docker Engine for Termux (arm64 UML guest running dockerd)
+           dktx boots a real Linux kernel as an unprivileged process and runs the
+           genuine containerd/dockerd/runc inside it, bridging the Docker API onto
+           a Termux-side unix socket. Unrooted-first. Not a hypervisor boundary.
+          Homepage: https://github.com/jimkardy/Poikolioj
+          EOF
+          # Note: .deb is for Debian-in-proot users; Termux installs via install.sh.
+          dpkg-deb --build --root-owner-group "$PKG" "target/dktx_${VER}_arm64.deb"
+          dpkg-deb --info "target/dktx_${VER}_arm64.deb"
+
+      - name: Checksums
+        working-directory: dockerd-termux
+        run: |
+          set -euo pipefail
+          VER=$(./bin/dktx-aarch64 --version | awk '{print $2}')
+          ( cd bin && sha256sum dktx-aarch64 ) > bin/SHA256SUMS
+          ( cd target && sha256sum "dktx_${VER}_arm64.deb" | sed "s|  |  |" ) >> bin/SHA256SUMS
+          cat bin/SHA256SUMS
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Publish release
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release || github.event_name == 'push' }}
+        working-directory: dockerd-termux
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VER=$(./bin/dktx-aarch64 --version | awk '{print $2}')
+          TAG="dktx-v${VER}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" bin/dktx-aarch64 bin/SHA256SUMS "target/dktx_${VER}_arm64.deb" --clobber
+          else
+            gh release create "$TAG" \
+              bin/dktx-aarch64 bin/SHA256SUMS "target/dktx_${VER}_arm64.deb" \
+              --title "dktx $VER" \
+              --notes "Prebuilt aarch64 binary and .deb. Install on Termux with the one-liner in dockerd-termux/README.md. The guest kernel/rootfs are not in this release yet (M1)."
+          fi
+
+      - name: Commit the binary back into the repo
+        if: ${{ inputs.commit_binary }}
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add dockerd-termux/bin/dktx-aarch64 dockerd-termux/bin/SHA256SUMS
+          if git diff --cached --quiet; then
+            echo "binary unchanged; nothing to commit"
+          else
+            git commit -m "Update prebuilt dktx aarch64 binary"
+            git pull --rebase --autostash origin main
+            git push origin HEAD:main
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dktx-aarch64
+          path: |
+            dockerd-termux/bin/dktx-aarch64
+            dockerd-termux/bin/SHA256SUMS
+            dockerd-termux/target/*.deb
+          retention-days: 30

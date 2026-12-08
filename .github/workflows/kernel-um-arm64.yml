@@ -1,33 +1,29 @@
 name: kernel-um-arm64
 
-# We own the kernel floor: apply the vendored arm64 UML series to a pinned base
-# and build it. Manual trigger only until the series is imported and reviewed —
-# a schedule that fails nightly is noise, not a safety net.
+# M1: build the arm64 UML kernel FROM OUR VENDORED PATCHES, pack a minimal guest,
+# boot it, and prove the guest reaches DKTX_GUEST_READY.
 #
-# Lives at the repo root because GitHub only reads .github/workflows/ there;
-# the work itself happens in dockerd-termux/.
+# Build input is the tagged upstream base recorded in kernel/PINNED
+# (v7.2-rc4, verified at import to resolve to the exact base commit), plus the
+# 56 patches in kernel/patches/. The fork is not required to build, which is the
+# entire point of vendoring: we can fix a patch ourselves.
+#
+# Runs on an arm64 runner because a UML kernel for aarch64 only *runs* on
+# aarch64 — a cross-built kernel cannot be booted to prove anything.
 
 on:
   workflow_dispatch:
-    inputs:
-      base_ref:
-        description: "Upstream base tag to apply the series onto"
-        required: true
-        default: "v6.12"
-      upload:
-        description: "Upload the built kernel as an artifact"
-        type: boolean
-        default: false
   push:
     paths:
       - "dockerd-termux/kernel/patches/**"
       - "dockerd-termux/kernel/PINNED"
+      - "dockerd-termux/guest/init"
       - ".github/workflows/kernel-um-arm64.yml"
 
 jobs:
-  build:
+  build-and-boot:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 90
+    timeout-minutes: 120
     defaults:
       run:
         working-directory: dockerd-termux
@@ -35,70 +31,155 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Read the pin
+        id: pin
+        run: |
+          set -euo pipefail
+          . kernel/PINNED
+          echo "base_tag=$pinned_base_tag" >> "$GITHUB_OUTPUT"
+          echo "base_url=$pinned_base_url" >> "$GITHUB_OUTPUT"
+          echo "base_sha=$pinned_base"     >> "$GITHUB_OUTPUT"
+          echo "series_sha=$pinned_sha"    >> "$GITHUB_OUTPUT"
+          echo "patches=$(ls -1 kernel/patches/*.patch | wc -l)" >> "$GITHUB_OUTPUT"
+
       - name: Toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential bc bison flex libelf-dev libssl-dev \
-            clang lld llvm python3 rsync cpio
+            python3 rsync cpio gzip xz-utils file
 
-      - name: Require a vendored series
+      - name: Fetch the pinned upstream base
         run: |
-          if ! ls kernel/patches/*.patch >/dev/null 2>&1; then
-            echo "::error::kernel/patches is empty — run scripts/vendor-kernel.sh and commit the series first"
-            exit 1
-          fi
-          cat kernel/PINNED
-
-      - name: Fetch pinned base (shallow)
-        run: |
-          BASE="${{ inputs.base_ref || 'v6.12' }}"
+          set -euo pipefail
+          TAG="${{ steps.pin.outputs.base_tag }}"
           git init -q kernel/linux
-          git -C kernel/linux remote add origin https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git
-          git -C kernel/linux fetch -q --depth 1 origin "refs/tags/${BASE}:refs/tags/${BASE}"
-          git -C kernel/linux checkout -q "${BASE}"
-          echo "base=${BASE}" >> "$GITHUB_ENV"
+          git -C kernel/linux remote add origin "${{ steps.pin.outputs.base_url }}"
+          git -C kernel/linux fetch -q --depth 1 origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          git -C kernel/linux checkout -q "$TAG"
+          GOT=$(git -C kernel/linux rev-parse HEAD)
+          echo "base checked out: $GOT"
+          [ "$GOT" = "${{ steps.pin.outputs.base_sha }}" ] || {
+            echo "::error::tag $TAG does not resolve to the pinned base; update kernel/PINNED"; exit 1; }
 
-      - name: Apply the series
+      - name: Apply the vendored series
         run: |
+          set -euo pipefail
           cd kernel/linux
+          n=0
           for p in ../patches/*.patch; do
-            echo "applying $p"
             git apply --index "$p" || { echo "::error::failed to apply $p"; exit 1; }
+            n=$((n+1))
           done
+          echo "applied $n patches" | tee -a "$GITHUB_STEP_SUMMARY"
+          git --no-pager log --oneline -1
 
       - name: Configure
         run: |
+          set -euo pipefail
           cd kernel/linux
-          # ARCH=um SUBARCH=arm64 builds a kernel that runs as an aarch64 process.
           make -s ARCH=um SUBARCH=arm64 defconfig
-          # The options Docker needs inside the guest, plus what the port requires.
+          # What Docker needs inside the guest, and what the port itself requires.
           ./scripts/config --file .config \
             -e NAMESPACES -e NET_NS -e PID_NS -e IPC_NS -e UTS_NS -e USER_NS \
-            -e CGROUPS -e CGROUP_SCHED -e CGROUP_PIDS -e MEMCG -e BLK_CGROUP \
-            -e SECCOMP -e SECCOMP_FILTER \
-            -e OVERLAY_FS -e BRIDGE -e VETH -e NETFILTER -e NF_TABLES \
-            -e IP_NF_FILTER -e IP_NF_NAT -e IP_NF_TARGET_MASQUERADE
+            -e CGROUPS -e CGROUP_SCHED -e CGROUP_PIDS -e CGROUP_CPUSET -e MEMCG -e BLK_CGROUP \
+            -e SECCOMP -e SECCOMP_FILTER -e OVERLAY_FS \
+            -e BRIDGE -e VETH -e NETFILTER -e NF_TABLES -e NETFILTER_ADVANCED \
+            -e IP_NF_FILTER -e IP_NF_NAT -e IP_NF_TARGET_MASQUERADE \
+            -e IP6_NF_FILTER -e IP6_NF_NAT -e IP6_NF_TARGET_MASQUERADE \
+            -e DEVTMPFS -e DEVTMPFS_MOUNT -e TMPFS -e BLK_DEV_INITRD
           make -s ARCH=um SUBARCH=arm64 olddefconfig
+          grep -E 'CONFIG_(CGROUPS|SECCOMP|OVERLAY_FS|VETH|NET_NS)=' .config | head
 
-      - name: Build
+      - name: Build kernel
         run: |
+          set -euo pipefail
           cd kernel/linux
-          make -j"$(nproc)" ARCH=um SUBARCH=arm64
+          make -j"$(nproc)" ARCH=um SUBARCH=arm64 2>&1 | tail -30
           ls -l linux
+          file linux
 
-      - name: Report size
+      - name: Measure (stripped and unstripped)
         run: |
+          set -euo pipefail
           cd kernel/linux
-          strip -s linux -o linux.stripped || cp linux linux.stripped
-          printf 'unstripped=%s stripped=%s\n' \
-            "$(stat -c%s linux)" "$(stat -c%s linux.stripped)" | tee "$GITHUB_STEP_SUMMARY"
+          UNSTRIPPED=$(stat -c%s linux)
+          cp linux linux.stripped && strip -s linux.stripped
+          STRIPPED=$(stat -c%s linux.stripped)
+          {
+            echo "## Kernel sizes"
+            echo
+            echo "| | bytes | human |"
+            echo "|---|---|---|"
+            echo "| unstripped | $UNSTRIPPED | $(numfmt --to=iec $UNSTRIPPED) |"
+            echo "| stripped | $STRIPPED | $(numfmt --to=iec $STRIPPED) |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$STRIPPED" -gt 41943040 ]; then
+            echo "::warning::stripped kernel is $((STRIPPED/1048576)) MB, above the 40 MB target from docs/design.md"
+          fi
 
-      - name: Upload kernel
-        if: ${{ inputs.upload }}
-        uses: actions/upload-artifact@v4
+      - name: Find the stub executable
+        id: stub
+        run: |
+          set -uo pipefail
+          cd kernel/linux
+          echo "== candidate stub artifacts =="
+          find . -type f -name '*stub*' | head -20
+          STUB=$(find . -type f -name '*stub*' -perm -u+x | head -1)
+          if [ -z "$STUB" ]; then
+            echo "::warning::no stub_exe artifact found; boot will fail. Report the find output above."
+          else
+            echo "using stub_exe=$STUB"
+          fi
+          echo "path=$STUB" >> "$GITHUB_OUTPUT"
+
+      - name: Pack a minimal guest (initramfs)
+        run: |
+          set -euo pipefail
+          W="$PWD/target/guest"; rm -rf "$W"; mkdir -p "$W"
+          MR=alpine-minirootfs-3.21.10-aarch64.tar.gz
+          curl -fsSL -o /tmp/alpine.tgz \
+            "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/$MR"
+          tar -xzf /tmp/alpine.tgz -C "$W"
+          install -Dm0755 guest/init "$W/init"
+          ( cd "$W" && find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -1 ) > target/initramfs.cpio.gz
+          ls -l target/initramfs.cpio.gz | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Boot the guest and look for the marker
+        run: |
+          set -uo pipefail
+          set +e
+          STUB="${{ steps.stub.outputs.path }}"
+          STUBARG=""
+          [ -n "$STUB" ] && STUBARG="stub_exe=$STUB"
+          ( cd kernel/linux && timeout 240 ./linux \
+              mem=512M initrd="$PWD/../../target/initramfs.cpio.gz" \
+              con=null con0=null,fd:1 seccomp=on $STUBARG ) \
+            > target/boot.log 2>&1
+          RC=$?
+          echo "exit=$RC"
+          echo "== boot log (tail) =="; tail -40 target/boot.log
+          {
+            echo "## Guest boot"
+            echo '```'
+            tail -25 target/boot.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if grep -q 'DKTX_GUEST_READY' target/boot.log; then
+            echo "marker: DKTX_GUEST_READY found" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::DKTX_GUEST_READY not found — this is what M1 is for; read boot.log"
+            exit 1
+          fi
+          # The marker is the verdict; the exit code is not (a guest that dies and
+          # one that never started are indistinguishable from it).
+
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: linux-um-arm64-${{ env.base }}
+          name: kernel-um-arm64-m1
           path: |
             dockerd-termux/kernel/linux/linux.stripped
-          retention-days: 7
+            dockerd-termux/target/initramfs.cpio.gz
+            dockerd-termux/target/boot.log
+          retention-days: 14

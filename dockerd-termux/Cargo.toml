@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.70"
 description = "A real Docker Engine for Termux: boot an arm64 User-Mode Linux guest running genuine dockerd and bridge its socket to $PREFIX"
-license = "Apache-2.0"
+license = "MIT"
 readme = "README.md"
 publish = false
 
