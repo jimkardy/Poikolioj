@@ -385,7 +385,11 @@ fn serve_session(mut cli: UnixStream, serial: Arc<Mutex<UnixStream>>) -> io::Res
     write_frame(&mut *ser, F_START, &[])?;
 
     let mut fr = FrameReader::new();
-    let mut buf = [0u8; 4096];
+    // UML's serial input is edge-triggered epoll feeding a byte-at-a-time
+    // interrupt. Feeding it 4 KiB bursts loses edges when the guest flip
+    // buffer stalls (runs 22-25 always died right after container start).
+    // Pace the host: 1 KiB frames, 1 ms between writes.
+    let mut buf = [0u8; 1024];
     let mut ours_closed = false;
     let mut last_rx = Instant::now();
     let mut last_activity = Instant::now();
@@ -415,6 +419,7 @@ fn serve_session(mut cli: UnixStream, serial: Arc<Mutex<UnixStream>>) -> io::Res
                             break 'session;
                         }
                     }
+                    thread::sleep(Duration::from_millis(1));
                 }
                 Err(ref e) if is_timeout(e) => {}
                 Err(e) => {
@@ -851,7 +856,7 @@ fn cmd_relay(args: &[String]) -> Result<(), u8> {
     });
 
     let mut current: Option<UnixStream> = None;
-    let mut buf = [0u8; 4096];
+    let mut buf = [0u8; 1024];
     let mut frames_to_host: u64 = 0;
     let mut frames_from_host: u64 = 0;
     let mut loops: u64 = 0;
