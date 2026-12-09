@@ -91,7 +91,7 @@ tar -xzf "$WORK/docker.tgz" -C "$WORK"
 GLIBC_DEB="${GLIBC_DEB:-https://deb.debian.org/debian/pool/main/g/glibc/libc6_2.36-9+deb12u14_arm64.deb}"
 curl -fsSL -o "$WORK/libc6.deb" "$GLIBC_DEB"
 mkdir -p "$WORK/glibc/data"
-( cd "$WORK/glibc/data" && ar x ../libc6.deb && tar -xJf data.tar.xz -C .. ./lib/aarch64-linux-gnu )
+( cd "$WORK/glibc/data" && ar x "$WORK/libc6.deb" && tar -xJf data.tar.xz -C .. ./lib/aarch64-linux-gnu )
 "$SUDO" install -Dm0755 "$WORK/glibc/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1" "$ROOT/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
 for so in libc.so.6 libpthread.so.0 libdl.so.2 libresolv.so.2 libm.so.6 librt.so.1 libutil.so.1; do
     "$SUDO" install -Dm0755 "$WORK/glibc/lib/aarch64-linux-gnu/$so" "$ROOT/lib/aarch64-linux-gnu/$so"
