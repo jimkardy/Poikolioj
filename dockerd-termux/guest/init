@@ -96,11 +96,13 @@ fi
 
 # Preloaded image (offline: M2 has no guest networking). Built by CI.
 if [ -f /opt/dktx-preload.tar ]; then
-    if docker -H "unix://$DOCKER_SOCK" load -i /opt/dktx-preload.tar >/run/preload.log 2>&1; then
+    if timeout 180 docker -H "unix://$DOCKER_SOCK" load -i /opt/dktx-preload.tar >/run/preload.log 2>&1; then
         printf 'DKTX_PRELOAD ok\n'
     else
         printf 'DKTX_PRELOAD failed (see /run/preload.log)\n'
     fi
+    timeout 30 docker -H "unix://$DOCKER_SOCK" images >>/run/preload.log 2>&1 || true
+    sed 's/^/DKTX_PRELOAD_LOG /' /run/preload.log
 fi
 
 printf 'DKTX_GUEST_READY version=%s\n' "$DKTX_GUEST_VERSION"
