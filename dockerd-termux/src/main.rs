@@ -794,24 +794,48 @@ fn cmd_relay(args: &[String]) -> Result<(), u8> {
         let mut fr = FrameReader::new();
         // Bigger than MAX_FRAME: a frame must arrive whole in few reads.
         let mut buf = [0u8; 16384];
+        // Run 22: after the container-start request the guest went silent --
+        // no END, no later START, no panic. The reader thread either died,
+        // blocked in read, or spins on Ok(0)/Err without delivering frames.
+        // Count everything so the next console shows which.
+        let (mut reads, mut bytes, mut frames) = (0u64, 0u64, 0u64);
+        let mut dry = 0u64; // consecutive Ok(0) / Err reads
         loop {
-            // Blocking read on this dedicated thread is fine: writes happen
-            // on the main thread, frames arrive here, nobody starves.
             match tty_r.read(&mut buf) {
-                Ok(0) => thread::sleep(Duration::from_millis(5)),
+                Ok(0) => {
+                    dry += 1;
+                    if dry == 1 || dry % 200 == 0 {
+                        eprintln!("relay reader: Ok(0) x{dry} (reads={reads} bytes={bytes} frames={frames})");
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
                 Ok(n) => {
+                    dry = 0;
+                    reads += 1;
+                    bytes += n as u64;
                     fr.feed(&buf[..n]);
                     while let Some(f) = fr.next() {
+                        frames += 1;
                         if tx.send(f).is_err() {
+                            eprintln!("relay reader: channel closed after {frames} frames; exiting");
                             return;
                         }
+                    }
+                    if reads % 200 == 0 {
+                        eprintln!("relay reader: {reads} reads, {bytes} bytes, {frames} frames delivered");
                     }
                 }
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(5));
                 }
                 Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => thread::sleep(Duration::from_millis(50)),
+                Err(e) => {
+                    dry += 1;
+                    if dry == 1 || dry % 200 == 0 {
+                        eprintln!("relay reader: read error x{dry}: {e} (reads={reads} bytes={bytes} frames={frames})");
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
             }
         }
     });
@@ -820,6 +844,7 @@ fn cmd_relay(args: &[String]) -> Result<(), u8> {
     let mut buf = [0u8; 4096];
     let mut frames_to_host: u64 = 0;
     let mut frames_from_host: u64 = 0;
+    let mut loops: u64 = 0;
 
     loop {
         // host -> docker: ONE frame per iteration, then back to the docker
@@ -882,6 +907,10 @@ fn cmd_relay(args: &[String]) -> Result<(), u8> {
                 Err(_) => current = None,
             },
             None => thread::sleep(Duration::from_millis(2)),
+        }
+        loops += 1;
+        if loops % 3000 == 0 {
+            eprintln!("relay main alive: loops={loops} session_open={} frames_from_host={frames_from_host} frames_to_host={frames_to_host}", current.is_some());
         }
         if frames_to_host % 200 == 0 && frames_to_host > 0 {
             eprintln!("relay: progress host->docker frames={frames_from_host} docker->host frames={frames_to_host}");
