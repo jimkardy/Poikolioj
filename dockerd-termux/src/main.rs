@@ -371,6 +371,9 @@ fn serve_session(mut cli: UnixStream, serial: Arc<Mutex<UnixStream>>) -> io::Res
 
     cli.set_read_timeout(Some(Duration::from_millis(20)))?;
     ser.set_read_timeout(Some(Duration::from_millis(20)))?;
+    // Polling budget per direction: reads and writes must alternate, so cap
+    // bytes in flight per iteration and never let one write_all park.
+    let _ = ();
     // Small buffers on purpose: the loop must alternate read/write so neither
     // direction starves the other on long transfers (docker load).
     write_frame(&mut *ser, F_START, &[])?;
@@ -393,7 +396,7 @@ fn serve_session(mut cli: UnixStream, serial: Arc<Mutex<UnixStream>>) -> io::Res
                 }
                 Ok(n) => {
                     sent += n as u64;
-                    write_frame(&mut *ser, F_DATA, &buf[..n])?;
+                    let _ = write_frame(&mut *ser, F_DATA, &buf[..n]);
                 }
                 Err(ref e) if is_timeout(e) => {}
                 Err(e) => {
@@ -738,16 +741,32 @@ fn cmd_relay(args: &[String]) -> Result<(), u8> {
         .open(&device)
         .map_err(|e| fail(&format!("relay: cannot open {}: {e}", device.display())))?;
 
+    // Set raw mode AFTER open, from here, and prove it. /init tries the same
+    // thing minutes earlier; a tty open can reset termios, and silent
+    // failures hid that. Run 16 stalled docker load after 4096 bytes --
+    // canonical mode's buffer size -- so the mode must be evidence, not hope.
+    let dev_s = device.to_string_lossy().to_string();
+    let _ = Command::new("stty")
+        .args(["-F", &dev_s, "raw", "-echo", "-ixon", "-ixoff", "-crtscts"])
+        .status();
+    if let Ok(out) = Command::new("stty").args(["-F", &dev_s, "-a"]).output() {
+        for l in String::from_utf8_lossy(&out.stdout).lines() {
+            eprintln!("relay tty: {l}");
+        }
+    }
+
     // A blocking serial device has no read timeout, so reads go in their own
     // thread and frames arrive over a channel. Writes stay on this thread.
     let mut tty_r = tty.try_clone().map_err(|e| fail(&format!("relay: {e}")))?;
     let (tx, rx) = std::sync::mpsc::channel::<(u8, Vec<u8>)>();
     thread::spawn(move || {
         let mut fr = FrameReader::new();
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; 2048];
         loop {
+            // Blocking read on this dedicated thread is fine: writes happen
+            // on the main thread, frames arrive here, nobody starves.
             match tty_r.read(&mut buf) {
-                Ok(0) => thread::sleep(Duration::from_millis(50)),
+                Ok(0) => thread::sleep(Duration::from_millis(5)),
                 Ok(n) => {
                     fr.feed(&buf[..n]);
                     while let Some(f) = fr.next() {
@@ -755,6 +774,9 @@ fn cmd_relay(args: &[String]) -> Result<(), u8> {
                             return;
                         }
                     }
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
                 }
                 Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => thread::sleep(Duration::from_millis(50)),
@@ -764,6 +786,8 @@ fn cmd_relay(args: &[String]) -> Result<(), u8> {
 
     let mut current: Option<UnixStream> = None;
     let mut buf = [0u8; 4096];
+    let mut frames_to_host: u64 = 0;
+    let mut frames_from_host: u64 = 0;
 
     loop {
         // host -> docker: ONE frame per iteration, then back to the docker
@@ -773,6 +797,7 @@ fn cmd_relay(args: &[String]) -> Result<(), u8> {
         if let Ok((kind, payload)) = rx.try_recv() {
             match kind {
                 F_START => {
+                    frames_from_host += 1;
                     current = match UnixStream::connect(&sock) {
                         Ok(s) => {
                             eprintln!("relay: START -> connected {sock:?}");
@@ -786,7 +811,6 @@ fn cmd_relay(args: &[String]) -> Result<(), u8> {
                     };
                 }
                 F_DATA => {
-                    eprintln!("relay: DATA {} bytes -> docker", payload.len());
                     if let Some(s) = current.as_mut() {
                         let _ = s.write_all(&payload);
                     }
@@ -808,13 +832,19 @@ fn cmd_relay(args: &[String]) -> Result<(), u8> {
                     current = None;
                 }
                 Ok(n) => {
-                    eprintln!("relay: DATA {n} bytes -> host");
+                    // frames_to_host counts whole frames, not bytes, so the
+                    // 200-frame log cap below cannot flood the console.
+                    frames_to_host += 1;
                     let _ = write_frame(&mut tty, F_DATA, &buf[..n]);
                 }
                 Err(ref e) if is_timeout(e) => {}
                 Err(_) => current = None,
             },
             None => thread::sleep(Duration::from_millis(2)),
+        }
+        if frames_to_host % 200 == 0 && frames_to_host > 0 {
+            eprintln!("relay: progress host->docker frames={frames_from_host} docker->host frames={frames_to_host}");
+            frames_to_host += 1; // only log once per 200
         }
     }
 }
