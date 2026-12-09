@@ -99,13 +99,26 @@ done
 "$SUDO" ln -sf aarch64-linux-gnu/ld-linux-aarch64.so.1 "$ROOT/lib/ld-linux-aarch64.so.1"
 
 for b in /usr/bin/containerd /usr/bin/containerd-shim-runc-v2 /usr/bin/runc \
-         /usr/bin/dockerd /usr/bin/docker \
+         /usr/bin/dockerd /usr/bin/docker /usr/bin/docker-init \
          /lib/ld-linux-aarch64.so.1 /lib/aarch64-linux-gnu/libc.so.6; do
     [ -e "$ROOT$b" ] || { echo "ERROR: missing engine binary in rootfs: $b" >&2; exit 1; }
 done
 
 echo "==> guest init + relay binary"
 "$SUDO" install -Dm0755 guest/init "$ROOT/init"
+
+# docker-init: dockerd needs it in PATH as the container PID-1 reaper.
+# Run 28 proved the cost of its absence: a warning per API call and a ~60 s
+# DNS stall before the shim started, past the prove script's kill. Built
+# from guest/docker-init.rs (static, std-only) by .github/workflows/dktx-m2.yml
+# into target/docker-init before this script runs; also buildable locally:
+echo "==> docker-init"
+if [ -x target/docker-init ]; then
+    "$SUDO" install -Dm0755 target/docker-init "$ROOT/usr/bin/docker-init"
+else
+    echo "WARNING: target/docker-init missing; containers will stall on start" >&2
+    exit 1
+fi
 if [ -x "$DKTXD_DST" ]; then
     "$SUDO" install -Dm0755 "$DKTXD_DST" "$ROOT/usr/bin/dktx"
 else
