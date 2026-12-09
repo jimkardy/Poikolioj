@@ -99,6 +99,20 @@ else
     echo "RESULT: hello-world printed its message"
 fi
 
+# Evidence when the run fails: what state is the container in, and what did
+# it log? Run 26 died here -- guest relay alive, dockerd silent on the
+# attach stream -- so ask the daemon directly before tearing down.
+echo
+echo "===== container state after run ====="
+timeout --signal=KILL 15 docker ps -a 2>&1 || true
+CID=$(timeout --signal=KILL 15 docker ps -aq --latest 2>/dev/null || true)
+if [ -n "$CID" ]; then
+    echo "--- inspect (State, exit code, error) ---"
+    timeout --signal=KILL 15 docker inspect -f 'state={{.State.Status}} running={{.State.Running}} exit={{.State.ExitCode}} error={{.State.Error}} started={{.State.StartedAt}} finished={{.State.FinishedAt}}' "$CID" 2>&1 || true
+    echo "--- logs ---"
+    timeout --signal=KILL 15 docker logs "$CID" 2>&1 || true
+fi
+
 echo
 echo "===== dktx down ====="
 dktx down || true
