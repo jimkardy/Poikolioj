@@ -456,11 +456,16 @@ fn serve_session(mut cli: UnixStream, serial: Arc<Mutex<UnixStream>>) -> io::Res
         if ours_closed && last_rx.elapsed() > Duration::from_millis(250) {
             break 'session;
         }
-        // A session silent in both directions for 3 s is finished, whatever
+        // A session silent in both directions for 60 s is finished, whatever
         // the client thinks. One wedged client must never starve the rest of
-        // the engine behind the serial lock (runs 19-20).
-        if last_activity.elapsed() > Duration::from_secs(3) {
-            eprintln!("dktx: session idle 3s (sent {sent}, recv {recv}); releasing serial lock");
+        // the engine behind the serial lock -- but 3 s was far too short:
+        // container create/start legitimately goes quiet for longer, and
+        // releasing then sent a second START into a guest session that was
+        // still open, so the guest dropped it and docker run saw EOF.
+        // Always send END first so the guest closes its side cleanly.
+        if last_activity.elapsed() > Duration::from_secs(60) {
+            eprintln!("dktx: session idle 60s (sent {sent}, recv {recv}); releasing serial lock");
+            let _ = write_frame(&mut *ser, F_END, &[]);
             break 'session;
         }
     }
@@ -824,6 +829,10 @@ fn cmd_relay(args: &[String]) -> Result<(), u8> {
         if let Ok((kind, payload)) = rx.try_recv() {
             match kind {
                 F_START => {
+                    if current.is_some() {
+                        eprintln!("relay: START while session open; closing previous docker side");
+                        let _ = write_frame(&mut tty, F_END, &[]);
+                    }
                     frames_from_host = 0;
                     frames_to_host = 0;
                     current = match UnixStream::connect(&sock) {
