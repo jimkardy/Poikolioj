@@ -26,7 +26,7 @@ on:
       - "dockerd-termux/src/main.rs"
       - "dockerd-termux/guest/init"
       - "dockerd-termux/scripts/build-rootfs.sh"
-      - "dockerd-termux/guest/docker-init.rs"
+      - "dockerd-termux/guest/docker-init.c"
       - "dockerd-termux/scripts/prove-m2.sh"
       - "dockerd-termux/bin/**"
       - ".github/workflows/dktx-m2.yml"
@@ -160,11 +160,12 @@ jobs:
       - name: Build docker-init (static container PID-1 reaper)
         run: |
           set -euo pipefail
-          LLD="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
-          rustc -O -C panic=abort --target aarch64-unknown-linux-musl \
-            -C linker="$LLD" -C link-arg=-static \
-            guest/docker-init.rs -o target/docker-init
+          # C + clang: the Toolchain step installs clang/lld but no rustc
+          # (run 29 failed here silently behind continue-on-error).
+          clang --target=aarch64-linux-musl -Os -static -fuse-ld=lld \
+            guest/docker-init.c -o target/docker-init
           chmod +x target/docker-init
+          file target/docker-init
           echo "docker-init=$(stat -c%s target/docker-init) bytes" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Build the guest rootfs (initramfs)

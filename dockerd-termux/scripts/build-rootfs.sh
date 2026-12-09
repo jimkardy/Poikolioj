@@ -110,7 +110,7 @@ echo "==> guest init + relay binary"
 # docker-init: dockerd needs it in PATH as the container PID-1 reaper.
 # Run 28 proved the cost of its absence: a warning per API call and a ~60 s
 # DNS stall before the shim started, past the prove script's kill. Built
-# from guest/docker-init.rs (static, std-only) by .github/workflows/dktx-m2.yml
+# from guest/docker-init.c (static C) by .github/workflows/dktx-m2.yml
 # into target/docker-init before this script runs; also buildable locally:
 echo "==> docker-init"
 if [ -x target/docker-init ]; then
