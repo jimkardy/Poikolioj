@@ -371,10 +371,12 @@ fn serve_session(mut cli: UnixStream, serial: Arc<Mutex<UnixStream>>) -> io::Res
 
     cli.set_read_timeout(Some(Duration::from_millis(20)))?;
     ser.set_read_timeout(Some(Duration::from_millis(20)))?;
+    // Small buffers on purpose: the loop must alternate read/write so neither
+    // direction starves the other on long transfers (docker load).
     write_frame(&mut *ser, F_START, &[])?;
 
     let mut fr = FrameReader::new();
-    let mut buf = [0u8; 16384];
+    let mut buf = [0u8; 4096];
     let mut ours_closed = false;
     let mut last_rx = Instant::now();
     let (mut sent, mut recv) = (0u64, 0u64);
@@ -742,7 +744,7 @@ fn cmd_relay(args: &[String]) -> Result<(), u8> {
     let (tx, rx) = std::sync::mpsc::channel::<(u8, Vec<u8>)>();
     thread::spawn(move || {
         let mut fr = FrameReader::new();
-        let mut buf = [0u8; 16384];
+        let mut buf = [0u8; 4096];
         loop {
             match tty_r.read(&mut buf) {
                 Ok(0) => thread::sleep(Duration::from_millis(50)),
@@ -761,11 +763,14 @@ fn cmd_relay(args: &[String]) -> Result<(), u8> {
     });
 
     let mut current: Option<UnixStream> = None;
-    let mut buf = [0u8; 16384];
+    let mut buf = [0u8; 4096];
 
     loop {
-        // host -> docker
-        while let Ok((kind, payload)) = rx.try_recv() {
+        // host -> docker: ONE frame per iteration, then back to the docker
+        // read below. Draining the whole channel first starves docker ->
+        // host on long transfers (docker load), and a stalled host then
+        // stops reading, which stops the guest writing.
+        if let Ok((kind, payload)) = rx.try_recv() {
             match kind {
                 F_START => {
                     current = match UnixStream::connect(&sock) {
@@ -818,15 +823,31 @@ fn cmd_relay(args: &[String]) -> Result<(), u8> {
 // Frames
 // ---------------------------------------------------------------------------
 
+const MAX_FRAME: usize = 8192;
+
 fn write_frame<W: Write>(w: &mut W, kind: u8, payload: &[u8]) -> io::Result<()> {
-    let mut hdr = [0u8; 5];
-    hdr[0] = kind;
-    hdr[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-    w.write_all(&hdr)?;
-    if !payload.is_empty() {
-        w.write_all(payload)?;
+    // One frame per write, never more than MAX_FRAME. A 16 MiB one-shot
+    // write blocks the single thread in the guest relay while the host is
+    // also blocked writing the other way; both sides stop, so docker
+    // load (the only big transfer) froze at its first 16 KiB chunk.
+    let total = payload.len().max(1);
+    let mut off = 0usize;
+    loop {
+        let n = (total - off).min(MAX_FRAME);
+        let mut hdr = [0u8; 5];
+        hdr[0] = if off == 0 { kind } else { F_DATA };
+        hdr[1..5].copy_from_slice(&(n as u32).to_be_bytes());
+        w.write_all(&hdr)?;
+        if n > 0 {
+            w.write_all(&payload[off..off + n])?;
+        }
+        w.flush()?;
+        off += n;
+        if off >= total {
+            break;
+        }
     }
-    w.flush()
+    Ok(())
 }
 
 /// Buffered frame parser. Bytes that arrive mid-header are kept, so a read
