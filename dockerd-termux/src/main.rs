@@ -371,6 +371,12 @@ fn serve_session(mut cli: UnixStream, serial: Arc<Mutex<UnixStream>>) -> io::Res
 
     cli.set_read_timeout(Some(Duration::from_millis(20)))?;
     ser.set_read_timeout(Some(Duration::from_millis(20)))?;
+    // The serial lock is held for the whole session. A session that goes
+    // silent in BOTH directions must not wedge every later client behind it
+    // (runs 19-20: a held-open session starved docker run of the lock for
+    // 180 s). Writes get timeouts too, so a full tty cannot park the loop.
+    let _ = cli.set_write_timeout(Some(Duration::from_millis(100)));
+    let _ = ser.set_write_timeout(Some(Duration::from_millis(100)));
     // Polling budget per direction: reads and writes must alternate, so cap
     // bytes in flight per iteration and never let one write_all park.
     let _ = ();
@@ -382,6 +388,7 @@ fn serve_session(mut cli: UnixStream, serial: Arc<Mutex<UnixStream>>) -> io::Res
     let mut buf = [0u8; 4096];
     let mut ours_closed = false;
     let mut last_rx = Instant::now();
+    let mut last_activity = Instant::now();
     let (mut sent, mut recv) = (0u64, 0u64);
     let deadline = Instant::now() + Duration::from_secs(3600);
     let mut result = Ok(());
@@ -396,10 +403,9 @@ fn serve_session(mut cli: UnixStream, serial: Arc<Mutex<UnixStream>>) -> io::Res
                 }
                 Ok(n) => {
                     sent += n as u64;
+                    last_activity = Instant::now();
                     if sent == n as u64 {
                         eprintln!("dktx: session first write {n} bytes -> guest");
-                    } else if (sent / 4096) % 100 == 0 && sent % 4096 < n as u64 {
-                        eprintln!("dktx: session sent {sent} bytes -> guest so far");
                     }
                     match write_frame(&mut *ser, F_DATA, &buf[..n]) {
                         Ok(()) => {}
@@ -424,6 +430,7 @@ fn serve_session(mut cli: UnixStream, serial: Arc<Mutex<UnixStream>>) -> io::Res
             Ok(0) => break 'session,
             Ok(n) => {
                 last_rx = Instant::now();
+                last_activity = Instant::now();
                 recv += n as u64;
                 fr.feed(&buf[..n]);
             }
@@ -447,6 +454,13 @@ fn serve_session(mut cli: UnixStream, serial: Arc<Mutex<UnixStream>>) -> io::Res
         // asks for /version and then exits without a clean close). Without
         // this, one answered request would block every later session.
         if ours_closed && last_rx.elapsed() > Duration::from_millis(250) {
+            break 'session;
+        }
+        // A session silent in both directions for 3 s is finished, whatever
+        // the client thinks. One wedged client must never starve the rest of
+        // the engine behind the serial lock (runs 19-20).
+        if last_activity.elapsed() > Duration::from_secs(3) {
+            eprintln!("dktx: session idle 3s (sent {sent}, recv {recv}); releasing serial lock");
             break 'session;
         }
     }

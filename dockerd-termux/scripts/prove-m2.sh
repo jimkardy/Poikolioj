@@ -85,11 +85,11 @@ echo "(skipped: using the preloaded image in the guest rootfs)"
 
 echo
 echo "===== stock docker CLI: version ====="
-timeout -k 10 120 docker version || FAIL=1
+timeout --signal=KILL 30 docker version || FAIL=1
 
 echo
 echo "===== docker run --rm --network none hello-world ====="
-OUT=$(timeout -k 10 180 docker run --rm --network none hello-world 2>&1)
+OUT=$(timeout --signal=KILL 60 docker run --rm --network none hello-world 2>&1)
 RC=$?
 echo "$OUT"
 if [ "$RC" != 0 ] || ! echo "$OUT" | grep -q 'Hello from Docker'; then
