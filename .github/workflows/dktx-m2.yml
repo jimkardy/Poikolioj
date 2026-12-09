@@ -26,6 +26,7 @@ on:
       - "dockerd-termux/src/main.rs"
       - "dockerd-termux/guest/init"
       - "dockerd-termux/scripts/build-rootfs.sh"
+      - "dockerd-termux/scripts/prove-m2.sh"
       - "dockerd-termux/bin/**"
       - ".github/workflows/dktx-m2.yml"
 
