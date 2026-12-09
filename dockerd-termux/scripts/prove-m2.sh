@@ -78,19 +78,10 @@ curl -sS --max-time 20 --unix-socket "$DKTX_SOCKET" http://localhost/_ping; echo
 
 echo
 echo "===== docker load through the bridge ====="
-# The guest has no networking (M2 scope), and the rootfs preloads
-# hello-world. Do NOT docker pull through the bridge: it stalls on the
-# guest's dead network for a full minute and wedges the serial lock, which
-# is what runs 17-18 showed. Load a tar made by the runner's own daemon
-# only if docker save works without our daemon; otherwise skip to `run`
-# against the preloaded copy.
-if docker save hello-world -o /tmp/hello.tar 2>/dev/null && [ -s /tmp/hello.tar ]; then
-    # NOTE: `docker save` above uses DOCKER_HOST=our socket, so this file
-    # can only exist if our daemon already has the image. Skip quietly.
-    timeout -k 10 120 docker load -i /tmp/hello.tar || echo "(load failed; the rootfs has a preloaded copy)"
-else
-    echo "(no host-side tar; using the preloaded image in the guest rootfs)"
-fi
+# The guest has no networking (M2 scope) and the rootfs preloads
+# hello-world (DKTX_PRELOAD_LOG above proves it). Skip straight to `run`
+# against the preloaded copy: no pull, no save, no load through the bridge.
+echo "(skipped: using the preloaded image in the guest rootfs)" 
 
 echo
 echo "===== stock docker CLI: version ====="
@@ -114,7 +105,7 @@ dktx down || true
 sleep 2
 echo
 echo "===== host bridge log (sessions) ====="
-tail -40 "$UPLOG" 2>/dev/null || true
+tail -60 up.log 2>/dev/null || true
 dktx status || true
 
 echo

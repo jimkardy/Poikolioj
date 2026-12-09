@@ -398,6 +398,8 @@ fn serve_session(mut cli: UnixStream, serial: Arc<Mutex<UnixStream>>) -> io::Res
                     sent += n as u64;
                     if sent == n as u64 {
                         eprintln!("dktx: session first write {n} bytes -> guest");
+                    } else if (sent / 4096) % 100 == 0 && sent % 4096 < n as u64 {
+                        eprintln!("dktx: session sent {sent} bytes -> guest so far");
                     }
                     match write_frame(&mut *ser, F_DATA, &buf[..n]) {
                         Ok(()) => {}
@@ -808,7 +810,8 @@ fn cmd_relay(args: &[String]) -> Result<(), u8> {
         if let Ok((kind, payload)) = rx.try_recv() {
             match kind {
                 F_START => {
-                    frames_from_host += 1;
+                    frames_from_host = 0;
+                    frames_to_host = 0;
                     current = match UnixStream::connect(&sock) {
                         Ok(s) => {
                             eprintln!("relay: START -> connected {sock:?}");
@@ -823,7 +826,7 @@ fn cmd_relay(args: &[String]) -> Result<(), u8> {
                 }
                 F_DATA => {
                     frames_from_host += 1;
-                    if frames_from_host <= 3 || frames_from_host % 1000 == 0 {
+                    if frames_from_host <= 6 || frames_from_host % 100 == 0 {
                         eprintln!("relay: DATA {}b -> docker (frame #{frames_from_host})", payload.len());
                     }
                     if let Some(s) = current.as_mut() {
