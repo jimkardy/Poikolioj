@@ -81,20 +81,26 @@ tar -xzf "$WORK/docker.tgz" -C "$WORK"
 "$SUDO" install -Dm0755 "$WORK/runc"           "$ROOT/usr/bin/runc"
 
 # Fail the build here, not in CI's guest: dockerd execs `containerd` from $PATH.
-# containerd is glibc-dynamic (interp /lib/ld-linux-aarch64.so.1, NEEDED libc.so.6
-# etc.); the guest is Alpine/musl. Without this alias the guest dies with
-# `fork/exec /usr/bin/containerd: no such file or directory` even though the
-# file exists -- the kernel cannot find the interpreter. musl's loader serves
-# the glibc names well enough for Go binaries (they barely touch libc).
-"$SUDO" ln -sf ld-musl-aarch64.so.1 "$ROOT/lib/ld-linux-aarch64.so.1"
-"$SUDO" ln -sf libc.musl-aarch64.so.1 "$ROOT/lib/libc.so.6"
-"$SUDO" ln -sf libc.musl-aarch64.so.1 "$ROOT/lib/libpthread.so.0"
-"$SUDO" ln -sf libc.musl-aarch64.so.1 "$ROOT/lib/libdl.so.2"
-"$SUDO" ln -sf libc.musl-aarch64.so.1 "$ROOT/lib/libresolv.so.2"
+# containerd (upstream, unlike the static shim) is glibc-dynamic: interp
+# /lib/ld-linux-aarch64.so.1, NEEDED libc.so.6/libpthread.so.0/libdl.so.2/
+# libresolv.so.2/ld-linux-aarch64.so.1. Alpine ships musl only, and musl
+# cannot stand in for glibc (`fork/exec ... no such file or directory`,
+# then `__vfprintf_chk/__fprintf_chk/__res_search: symbol not found`).
+# Vendor the glibc runtime for arm64 from Debian bookworm and put it under
+# /lib/aarch64-linux-gnu/, the loader's default search path.
+GLIBC_DEB="${GLIBC_DEB:-https://deb.debian.org/debian/pool/main/g/glibc/libc6_2.36-9+deb12u14_arm64.deb}"
+curl -fsSL -o "$WORK/libc6.deb" "$GLIBC_DEB"
+mkdir -p "$WORK/glibc/data"
+( cd "$WORK/glibc/data" && ar x ../libc6.deb && tar -xJf data.tar.xz -C .. ./lib/aarch64-linux-gnu )
+"$SUDO" install -Dm0755 "$WORK/glibc/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1" "$ROOT/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
+for so in libc.so.6 libpthread.so.0 libdl.so.2 libresolv.so.2 libm.so.6 librt.so.1 libutil.so.1; do
+    "$SUDO" install -Dm0755 "$WORK/glibc/lib/aarch64-linux-gnu/$so" "$ROOT/lib/aarch64-linux-gnu/$so"
+done
+"$SUDO" ln -sf aarch64-linux-gnu/ld-linux-aarch64.so.1 "$ROOT/lib/ld-linux-aarch64.so.1"
 
 for b in /usr/bin/containerd /usr/bin/containerd-shim-runc-v2 /usr/bin/runc \
          /usr/bin/dockerd /usr/bin/docker \
-         /lib/ld-linux-aarch64.so.1 /lib/libc.so.6; do
+         /lib/ld-linux-aarch64.so.1 /lib/aarch64-linux-gnu/libc.so.6; do
     [ -e "$ROOT$b" ] || { echo "ERROR: missing engine binary in rootfs: $b" >&2; exit 1; }
 done
 
