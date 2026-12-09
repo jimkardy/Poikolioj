@@ -830,20 +830,23 @@ fn write_frame<W: Write>(w: &mut W, kind: u8, payload: &[u8]) -> io::Result<()> 
     // write blocks the single thread in the guest relay while the host is
     // also blocked writing the other way; both sides stop, so docker
     // load (the only big transfer) froze at its first 16 KiB chunk.
-    let total = payload.len().max(1);
+    if payload.is_empty() {
+        let mut hdr = [0u8; 5];
+        hdr[0] = kind;
+        w.write_all(&hdr)?;
+        return w.flush();
+    }
     let mut off = 0usize;
     loop {
-        let n = (total - off).min(MAX_FRAME);
+        let n = (payload.len() - off).min(MAX_FRAME);
         let mut hdr = [0u8; 5];
         hdr[0] = if off == 0 { kind } else { F_DATA };
         hdr[1..5].copy_from_slice(&(n as u32).to_be_bytes());
         w.write_all(&hdr)?;
-        if n > 0 {
-            w.write_all(&payload[off..off + n])?;
-        }
+        w.write_all(&payload[off..off + n])?;
         w.flush()?;
         off += n;
-        if off >= total {
+        if off >= payload.len() {
             break;
         }
     }
