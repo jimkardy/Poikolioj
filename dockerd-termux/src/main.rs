@@ -396,7 +396,17 @@ fn serve_session(mut cli: UnixStream, serial: Arc<Mutex<UnixStream>>) -> io::Res
                 }
                 Ok(n) => {
                     sent += n as u64;
-                    let _ = write_frame(&mut *ser, F_DATA, &buf[..n]);
+                    if sent == n as u64 {
+                        eprintln!("dktx: session first write {n} bytes -> guest");
+                    }
+                    match write_frame(&mut *ser, F_DATA, &buf[..n]) {
+                        Ok(()) => {}
+                        Err(e) => {
+                            eprintln!("dktx: write to guest failed after {sent} bytes: {e}");
+                            result = Err(e);
+                            break 'session;
+                        }
+                    }
                 }
                 Err(ref e) if is_timeout(e) => {}
                 Err(e) => {
@@ -761,7 +771,8 @@ fn cmd_relay(args: &[String]) -> Result<(), u8> {
     let (tx, rx) = std::sync::mpsc::channel::<(u8, Vec<u8>)>();
     thread::spawn(move || {
         let mut fr = FrameReader::new();
-        let mut buf = [0u8; 2048];
+        // Bigger than MAX_FRAME: a frame must arrive whole in few reads.
+        let mut buf = [0u8; 16384];
         loop {
             // Blocking read on this dedicated thread is fine: writes happen
             // on the main thread, frames arrive here, nobody starves.
@@ -811,6 +822,10 @@ fn cmd_relay(args: &[String]) -> Result<(), u8> {
                     };
                 }
                 F_DATA => {
+                    frames_from_host += 1;
+                    if frames_from_host <= 3 || frames_from_host % 1000 == 0 {
+                        eprintln!("relay: DATA {}b -> docker (frame #{frames_from_host})", payload.len());
+                    }
                     if let Some(s) = current.as_mut() {
                         let _ = s.write_all(&payload);
                     }
