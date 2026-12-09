@@ -786,9 +786,19 @@ fn cmd_relay(args: &[String]) -> Result<(), u8> {
         }
     }
 
-    // A blocking serial device has no read timeout, so reads go in their own
-    // thread and frames arrive over a channel. Writes stay on this thread.
-    let mut tty_r = tty.try_clone().map_err(|e| fail(&format!("relay: {e}")))?;
+    // Reads go in their own thread: a blocking read on the UML serial-line
+    // tty never woke again after the container-start session (run 24: main
+    // loop alive, reader silent in read(), later frames never delivered --
+    // the channel's SIGIO wakeup is lost once runc runs in the guest).
+    // Poll a SEPARATE non-blocking open instead; delivery then needs no
+    // wakeup at all. Writes stay blocking on the first fd.
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut tty_r = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc_flags_o_nonblock())
+        .open(&device)
+        .map_err(|e| fail(&format!("relay: cannot open reader {}: {e}", device.display())))?;
     let (tx, rx) = std::sync::mpsc::channel::<(u8, Vec<u8>)>();
     thread::spawn(move || {
         let mut fr = FrameReader::new();
@@ -951,6 +961,11 @@ fn write_frame<W: Write>(w: &mut W, kind: u8, payload: &[u8]) -> io::Result<()> 
         }
     }
     Ok(())
+}
+
+/// O_NONBLOCK on Linux (asm-generic): avoids a libc dependency.
+fn libc_flags_o_nonblock() -> i32 {
+    0o4000
 }
 
 /// Buffered frame parser. Bytes that arrive mid-header are kept, so a read
