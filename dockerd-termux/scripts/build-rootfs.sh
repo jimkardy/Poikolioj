@@ -65,14 +65,24 @@ curl -fsSL -o "$WORK/alpine.tar.gz" \
 "$SUDO" tar -xzf "$WORK/alpine.tar.gz" -C "$ROOT" --numeric-owner
 
 echo "==> containerd $CONTAINERD_VER, runc $RUNC_VER, docker CLI+daemon $DOCKER_VER (upstream static)"
+# The tarball holds its binaries under `bin/`. Extract INTO $ROOT/usr (with one
+# component stripped) so they land at /usr/bin/containerd etc. Stripping into
+# $ROOT put them at /containerd, which dockerd cannot find in $PATH -- the
+# guest then died with `exec: "containerd": executable file not found in $PATH`.
 curl -fsSL "https://github.com/containerd/containerd/releases/download/v${CONTAINERD_VER}/containerd-${CONTAINERD_VER}-linux-arm64.tar.gz" \
-    | "$SUDO" tar -xz -C "$ROOT" --strip-components=1
+    | "$SUDO" tar -xz -C "$ROOT/usr" --strip-components=1
 curl -fsSL -o "$WORK/runc" "https://github.com/opencontainers/runc/releases/download/v${RUNC_VER}/runc.arm64"
 curl -fsSL -o "$WORK/docker.tgz" "https://download.docker.com/linux/static/stable/aarch64/docker-${DOCKER_VER}.tgz"
 tar -xzf "$WORK/docker.tgz" -C "$WORK"
 "$SUDO" install -Dm0755 "$WORK/docker/dockerd" "$ROOT/usr/bin/dockerd"
 "$SUDO" install -Dm0755 "$WORK/docker/docker"  "$ROOT/usr/bin/docker"
 "$SUDO" install -Dm0755 "$WORK/runc"           "$ROOT/usr/bin/runc"
+
+# Fail the build here, not in CI's guest: dockerd execs `containerd` from $PATH.
+for b in /usr/bin/containerd /usr/bin/containerd-shim-runc-v2 /usr/bin/runc \
+         /usr/bin/dockerd /usr/bin/docker; do
+    [ -x "$ROOT$b" ] || { echo "ERROR: missing engine binary in rootfs: $b" >&2; exit 1; }
+done
 
 echo "==> guest init + relay binary"
 "$SUDO" install -Dm0755 guest/init "$ROOT/init"
