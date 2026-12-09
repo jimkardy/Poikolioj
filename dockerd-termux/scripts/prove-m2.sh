@@ -78,19 +78,19 @@ curl -sS --max-time 20 --unix-socket "$DKTX_SOCKET" http://localhost/_ping; echo
 
 echo
 echo "===== docker load through the bridge ====="
-docker pull hello-world >/dev/null 2>&1 || true
+timeout -k 10 60 docker pull hello-world >/dev/null 2>&1 || true
 docker save hello-world -o /tmp/hello.tar 2>/dev/null || true
 if [ -s /tmp/hello.tar ]; then
-    timeout 120 docker load -i /tmp/hello.tar || echo "(load failed; the rootfs has a preloaded copy)"
+    timeout -k 10 120 docker load -i /tmp/hello.tar || echo "(load failed; the rootfs has a preloaded copy)"
 fi
 
 echo
 echo "===== stock docker CLI: version ====="
-timeout 120 docker version || FAIL=1
+timeout -k 10 120 docker version || FAIL=1
 
 echo
 echo "===== docker run --rm --network none hello-world ====="
-OUT=$(timeout 180 docker run --rm --network none hello-world 2>&1)
+OUT=$(timeout -k 10 180 docker run --rm --network none hello-world 2>&1)
 RC=$?
 echo "$OUT"
 if [ "$RC" != 0 ] || ! echo "$OUT" | grep -q 'Hello from Docker'; then

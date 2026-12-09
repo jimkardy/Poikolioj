@@ -108,6 +108,12 @@ printf 'DKTX_GUEST_READY version=%s\n' "$DKTX_GUEST_VERSION"
 # --- the bridge -------------------------------------------------------------
 # One byte stream, framed, between this serial line and the real docker socket.
 if [ -n "${DKTX_SERIAL_DEV:-}" ] && [ -x /usr/bin/dktx ]; then
+    # Re-apply raw mode immediately before the relay opens the device (some
+    # drivers reset termios on open), and log the result: the GOAL line below
+    # is grep-able evidence in CI. `raw` alone passed once, then run 13 got
+    # 0 bytes on the first /version, so prove the mode instead of assuming it.
+    stty -F "$DKTX_SERIAL_DEV" raw -echo -crtscts 2>/dev/null || true
+    stty -F "$DKTX_SERIAL_DEV" -a 2>/dev/null | head -1 | sed 's/^/DKTX_TTY /' || true
     exec /usr/bin/dktx relay --device "$DKTX_SERIAL_DEV" --socket "$DOCKER_SOCK"
 fi
 

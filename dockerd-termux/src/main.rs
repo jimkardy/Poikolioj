@@ -376,6 +376,8 @@ fn serve_session(mut cli: UnixStream, serial: Arc<Mutex<UnixStream>>) -> io::Res
     let mut fr = FrameReader::new();
     let mut buf = [0u8; 16384];
     let mut ours_closed = false;
+    let mut last_rx = Instant::now();
+    let (mut sent, mut recv) = (0u64, 0u64);
     let deadline = Instant::now() + Duration::from_secs(3600);
     let mut result = Ok(());
 
@@ -387,7 +389,10 @@ fn serve_session(mut cli: UnixStream, serial: Arc<Mutex<UnixStream>>) -> io::Res
                     write_frame(&mut *ser, F_END, &[])?;
                     ours_closed = true;
                 }
-                Ok(n) => write_frame(&mut *ser, F_DATA, &buf[..n])?,
+                Ok(n) => {
+                    sent += n as u64;
+                    write_frame(&mut *ser, F_DATA, &buf[..n])?;
+                }
                 Err(ref e) if is_timeout(e) => {}
                 Err(e) => {
                     let _ = write_frame(&mut *ser, F_END, &[]);
@@ -400,7 +405,11 @@ fn serve_session(mut cli: UnixStream, serial: Arc<Mutex<UnixStream>>) -> io::Res
         // guest -> CLI
         match ser.read(&mut buf) {
             Ok(0) => break 'session,
-            Ok(n) => fr.feed(&buf[..n]),
+            Ok(n) => {
+                last_rx = Instant::now();
+                recv += n as u64;
+                fr.feed(&buf[..n]);
+            }
             Err(ref e) if is_timeout(e) => {}
             Err(e) => {
                 result = Err(e);
@@ -415,8 +424,17 @@ fn serve_session(mut cli: UnixStream, serial: Arc<Mutex<UnixStream>>) -> io::Res
                 _ => {}
             }
         }
+
+        // Release the serial lock after a short idle gap. Docker clients can
+        // keep an HTTP/1.1 socket open after answering (for example status
+        // asks for /version and then exits without a clean close). Without
+        // this, one answered request would block every later session.
+        if ours_closed && last_rx.elapsed() > Duration::from_millis(250) {
+            break 'session;
+        }
     }
 
+    eprintln!("dktx: session done: sent {sent} bytes to guest, recv {recv} bytes from guest");
     let _ = ser.set_read_timeout(None);
     result
 }
@@ -752,21 +770,26 @@ fn cmd_relay(args: &[String]) -> Result<(), u8> {
                 F_START => {
                     current = match UnixStream::connect(&sock) {
                         Ok(s) => {
+                            eprintln!("relay: START -> connected {sock:?}");
                             let _ = s.set_read_timeout(Some(Duration::from_millis(20)));
                             Some(s)
                         }
                         Err(e) => {
-                            eprintln!("relay: cannot connect to {}: {e}", sock.display());
+                            eprintln!("relay: START -> cannot connect {sock:?}: {e}");
                             None
                         }
                     };
                 }
                 F_DATA => {
+                    eprintln!("relay: DATA {} bytes -> docker", payload.len());
                     if let Some(s) = current.as_mut() {
                         let _ = s.write_all(&payload);
                     }
                 }
-                F_END => current = None,
+                F_END => {
+                    eprintln!("relay: END (host closed its side)");
+                    current = None;
+                }
                 _ => {}
             }
         }
@@ -775,10 +798,12 @@ fn cmd_relay(args: &[String]) -> Result<(), u8> {
         match current.as_mut() {
             Some(s) => match s.read(&mut buf) {
                 Ok(0) => {
+                    eprintln!("relay: docker closed its side -> END to host");
                     let _ = write_frame(&mut tty, F_END, &[]);
                     current = None;
                 }
                 Ok(n) => {
+                    eprintln!("relay: DATA {n} bytes -> host");
                     let _ = write_frame(&mut tty, F_DATA, &buf[..n]);
                 }
                 Err(ref e) if is_timeout(e) => {}
