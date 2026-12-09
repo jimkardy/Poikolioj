@@ -65,12 +65,14 @@ curl -fsSL -o "$WORK/alpine.tar.gz" \
 "$SUDO" tar -xzf "$WORK/alpine.tar.gz" -C "$ROOT" --numeric-owner
 
 echo "==> containerd $CONTAINERD_VER, runc $RUNC_VER, docker CLI+daemon $DOCKER_VER (upstream static)"
-# The tarball holds its binaries under `bin/`. Extract INTO $ROOT/usr (with one
-# component stripped) so they land at /usr/bin/containerd etc. Stripping into
-# $ROOT put them at /containerd, which dockerd cannot find in $PATH -- the
-# guest then died with `exec: "containerd": executable file not found in $PATH`.
+# The tarball holds its binaries under `bin/`. Extract WITHOUT stripping into
+# $ROOT/usr, so they land at /usr/bin/containerd etc. Both wrong variants were
+# tried and fail the same way in the guest (exec containerd not in $PATH):
+# strip into $ROOT -> /containerd; strip into $ROOT/usr -> /usr/containerd.
+# The binary check below catches either mistake at build time.
+mkdir -p "$ROOT/usr/bin"
 curl -fsSL "https://github.com/containerd/containerd/releases/download/v${CONTAINERD_VER}/containerd-${CONTAINERD_VER}-linux-arm64.tar.gz" \
-    | "$SUDO" tar -xz -C "$ROOT/usr" --strip-components=1
+    | "$SUDO" tar -xz -C "$ROOT/usr"
 curl -fsSL -o "$WORK/runc" "https://github.com/opencontainers/runc/releases/download/v${RUNC_VER}/runc.arm64"
 curl -fsSL -o "$WORK/docker.tgz" "https://download.docker.com/linux/static/stable/aarch64/docker-${DOCKER_VER}.tgz"
 tar -xzf "$WORK/docker.tgz" -C "$WORK"
