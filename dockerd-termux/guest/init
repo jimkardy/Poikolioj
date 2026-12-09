@@ -111,7 +111,7 @@ printf 'DKTX_GUEST_READY version=%s\n' "$DKTX_GUEST_VERSION"
 # silent after container start with no daemon errors visible anywhere --
 # dockerd.log is where a failed shim/exec start would say so. Background;
 # survives the exec below (reparented to the relay as PID 1).
-tail -f /run/dockerd.log 2>/dev/null | sed -u 's/^/DKTX_DOCKERD /' &
+tail -f /run/dockerd.log 2>/dev/null | awk '{print "DKTX_DOCKERD " $0; fflush()}' &
 
 # --- the bridge -------------------------------------------------------------
 # One byte stream, framed, between this serial line and the real docker socket.
