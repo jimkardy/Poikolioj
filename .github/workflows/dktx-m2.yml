@@ -15,6 +15,11 @@ name: dktx-m2
 
 on:
   workflow_dispatch:
+    inputs:
+      rebuild_kernel:
+        description: "Rebuild the kernel from pinned sources (default: reuse the published kernel)"
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
@@ -55,7 +60,28 @@ jobs:
             python3 cpio gzip file curl
           clang --version | head -1
 
+      - name: Decide kernel source (reuse the published kernel, or rebuild)
+        id: kernel
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REBUILD_INPUT: ${{ inputs.rebuild_kernel }}
+        run: |
+          set -uo pipefail
+          build=0; reason="reuse published kernel"
+          if [ "${REBUILD_INPUT:-false}" = "true" ]; then build=1; reason="rebuild input"; fi
+          if [ "${{ github.event_name }}" = "push" ]; then
+            if git -C "$GITHUB_WORKSPACE" diff --name-only "${{ github.event.before }}" "${{ github.sha }}" 2>/dev/null | grep -q '^dockerd-termux/kernel/'; then
+              build=1; reason="kernel inputs changed"
+            fi
+          fi
+          if ! gh release view dktx-runtime --json assets --jq '.assets[].name' 2>/dev/null | grep -qx 'dktx-kernel'; then
+            build=1; reason="no published kernel"
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "::notice::kernel build=$build ($reason)"
+
       - name: Fetch the pinned kernel base and apply the series
+        if: steps.kernel.outputs.build == 'true'
         run: |
           set -euo pipefail
           pin() { grep -E "^$1=" kernel/PINNED | head -1 | cut -d= -f2- | tr -d '"'; }
@@ -71,6 +97,7 @@ jobs:
           echo "::notice::applied $n patches"
 
       - name: Configure and build the kernel (out of tree, as the port's harness does)
+        if: steps.kernel.outputs.build == 'true'
         run: |
           set -euo pipefail
           O="$GITHUB_WORKSPACE/dockerd-termux/build"
@@ -89,6 +116,7 @@ jobs:
           echo "O=$O" >> "$GITHUB_ENV"
 
       - name: Stage kernel + stub
+        if: steps.kernel.outputs.build == 'true'
         run: |
           set -euo pipefail
           install -Dm0755 "$O/linux" target/dktx-kernel
@@ -100,6 +128,24 @@ jobs:
             echo "kernel_unstripped=$(stat -c%s target/dktx-kernel)"
             echo "kernel_stripped=$(stat -c%s target/dktx-kernel.stripped)"
             echo "stub=$(stat -c%s target/dktx-stub)"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Reuse the published kernel and stub (no kernel change)
+        if: steps.kernel.outputs.build != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          gh release download dktx-runtime --dir target \
+            -p 'dktx-kernel' -p 'dktx-stub' -p 'SHA256SUMS' --clobber
+          grep -E ' (dktx-kernel|dktx-stub)$' target/SHA256SUMS > target/kernel.SHA256SUMS
+          (cd target && sha256sum -c kernel.SHA256SUMS)
+          chmod +x target/dktx-kernel target/dktx-stub
+          cp target/dktx-kernel target/dktx-kernel.stripped
+          {
+            echo "kernel_reused=$(stat -c%s target/dktx-kernel)"
+            echo "stub_reused=$(stat -c%s target/dktx-stub)"
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Save the hello-world image for offline load
